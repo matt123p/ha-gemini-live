@@ -2,7 +2,7 @@
 
 All notable changes to Gemini Live for Home Assistant are documented here.
 
-## Unreleased
+## 1.0.13
 
 - Added an optional **Listen for a follow-up only when the model needs more info**
   setting for Gemini, OpenAI, QwenCloud, and ElevenLabs Agents. When enabled,
