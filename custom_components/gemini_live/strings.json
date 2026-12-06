@@ -4,15 +4,20 @@
     "step": {
       "user": {
         "title": "Choose a live model provider",
-        "description": "Choose Google Gemini Live, OpenAI GPT Realtime, or QwenCloud Omni Realtime for the Home Assistant voice pipeline.",
+        "description": "Choose which service to use for the Home Assistant voice pipeline.",
         "data": {
           "provider": "Provider"
         }
       },
       "provider": {
         "title": "Connect to {provider}",
-        "description": "Enter the provider API key and choose how the live model should respond.",
+        "description": "Enter the provider credentials and choose how the live model should respond.",
         "data": {
+          "aws_access_key_id": "AWS access key ID",
+          "aws_secret_access_key": "AWS secret access key",
+          "aws_session_token": "AWS session token",
+          "aws_region": "AWS region",
+          "transcribe_nova": "Transcribe Amazon Nova",
           "api_key": "API key",
           "model": "Live model",
           "voice": "Voice",
@@ -35,6 +40,10 @@
           "transcribe_elevenlabs": "Transcribe ElevenLabs"
         },
         "data_description": {
+          "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
+          "aws_session_token": "Supply the session token when using temporary AWS credentials.",
+          "aws_region": "Choose a region where the selected Nova Sonic model is available to your AWS account.",
+          "transcribe_nova": "Stream the spoken-response transcript from Amazon Nova Sonic into Home Assistant.",
           "speech_language": "Choose a locale for spoken replies or select Use Gemini's default to clear it.",
           "use_extended_voices": "Load Google's extended preset voices for Gemini 4 Live. Submit to refresh the voice list for the speech language or region above.",
           "api_key": "Audio, text, Home Assistant tool schemas, and tool results are sent to the selected provider.",
@@ -61,6 +70,11 @@
         "title": "Reconfigure live model",
         "description": "Update the provider connection and response settings.",
         "data": {
+          "aws_access_key_id": "AWS access key ID",
+          "aws_secret_access_key": "AWS secret access key",
+          "aws_session_token": "AWS session token",
+          "aws_region": "AWS region",
+          "transcribe_nova": "Transcribe Amazon Nova",
           "api_key": "API key",
           "model": "Live model",
           "voice": "Voice",
@@ -83,6 +97,10 @@
           "transcribe_elevenlabs": "Transcribe ElevenLabs"
         },
         "data_description": {
+          "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
+          "aws_session_token": "Supply the session token when using temporary AWS credentials.",
+          "aws_region": "Choose a region where the selected Nova Sonic model is available to your AWS account.",
+          "transcribe_nova": "Stream the spoken-response transcript from Amazon Nova Sonic into Home Assistant.",
           "speech_language": "Choose a locale for spoken replies or select Use Gemini's default to clear it.",
           "use_extended_voices": "Load Google's extended preset voices for Gemini 4 Live. Submit to refresh the voice list for the speech language or region above.",
           "model": "After a model change, the form may refresh once to show only settings supported by that model. For ElevenLabs Agents, this is the LLM the agent uses; any model ID from the ElevenLabs Agents documentation can be entered.",
@@ -117,6 +135,11 @@
         "title": "Live model options",
         "description": "Update the provider connection and response settings.",
         "data": {
+          "aws_access_key_id": "AWS access key ID",
+          "aws_secret_access_key": "AWS secret access key",
+          "aws_session_token": "AWS session token",
+          "aws_region": "AWS region",
+          "transcribe_nova": "Transcribe Amazon Nova",
           "api_key": "API key",
           "model": "Live model",
           "voice": "Voice",
@@ -139,6 +162,10 @@
           "transcribe_elevenlabs": "Transcribe ElevenLabs"
         },
         "data_description": {
+          "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
+          "aws_session_token": "Supply the session token when using temporary AWS credentials.",
+          "aws_region": "Choose a region where the selected Nova Sonic model is available to your AWS account.",
+          "transcribe_nova": "Stream the spoken-response transcript from Amazon Nova Sonic into Home Assistant.",
           "speech_language": "Choose a locale for spoken replies or select Use Gemini's default to clear it.",
           "use_extended_voices": "Load Google's extended preset voices for Gemini 4 Live. Submit to refresh the voice list for the speech language or region above.",
           "model": "After a model change, the form may refresh once to show only settings supported by that model. For ElevenLabs Agents, this is the LLM the agent uses; any model ID from the ElevenLabs Agents documentation can be entered.",

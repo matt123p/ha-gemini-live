@@ -39,6 +39,38 @@ PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
 PROVIDER_PERSONAPLEX = "personaplex"
 PROVIDER_QWEN = "qwen"
+PROVIDER_NOVA = "nova"
+CONF_AWS_REGION = "aws_region"
+CONF_AWS_ACCESS_KEY_ID = "aws_access_key_id"
+CONF_AWS_SECRET_ACCESS_KEY = "aws_secret_access_key"
+CONF_AWS_SESSION_TOKEN = "aws_session_token"
+CONF_TRANSCRIBE_NOVA = "transcribe_nova"
+NOVA_DEFAULT_MODEL = "amazon.nova-2-5-sonic"
+NOVA_AVAILABLE_MODELS = [NOVA_DEFAULT_MODEL, "amazon.nova-2-sonic-v1:0"]
+NOVA_REGIONS = ["us-east-1", "us-west-2", "eu-north-1", "ap-northeast-1"]
+NOVA_DEFAULT_VOICE = "tiffany"
+NOVA_AVAILABLE_VOICES = {
+    "tiffany": "English (US, multilingual)",
+    "matthew": "English (US, multilingual)",
+    "amy": "English (UK)",
+    "olivia": "English (Australia)",
+    "kiara": "English (India) / Hindi",
+    "arjun": "English (India) / Hindi",
+    "ambre": "French",
+    "florian": "French",
+    "beatrice": "Italian",
+    "lorenzo": "Italian",
+    "tina": "German",
+    "lennart": "German",
+    "lupe": "Spanish (US)",
+    "carlos": "Spanish (US)",
+    "carolina": "Portuguese (Brazil)",
+    "leo": "Portuguese (Brazil)",
+}
+NOVA_SUPPORTED_LANGUAGES = [
+    "en", "en-US", "en-GB", "en-AU", "en-IN", "fr", "fr-FR", "it", "it-IT",
+    "de", "de-DE", "es", "es-US", "pt", "pt-BR", "hi", "hi-IN",
+]
 CONF_TRANSCRIBE_QWEN = "transcribe_qwen"
 QWEN_REALTIME_URL = "wss://maas.qwencloudapi.com/api-ws/v1/realtime"
 QWEN_DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"

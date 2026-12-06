@@ -1,11 +1,12 @@
-# Gemini Live, GPT Realtime, Qwen Realtime, and ElevenLabs Agents for Home Assistant
+# Gemini Live, GPT Realtime, Qwen Realtime, Amazon Nova Sonic, and ElevenLabs Agents for Home Assistant
 
 [![HACS validation](https://img.shields.io/github/actions/workflow/status/matt123p/ha-gemini-live/validate.yml?branch=main&label=HACS%20validation)](https://github.com/matt123p/ha-gemini-live/actions/workflows/validate.yml)
 [![GitHub release](https://img.shields.io/github/v/release/matt123p/ha-gemini-live)](https://github.com/matt123p/ha-gemini-live/releases)
 [![License](https://img.shields.io/github/license/matt123p/ha-gemini-live)](LICENSE)
 
 This custom Home Assistant integration connects the Home Assistant voice pipeline
-directly to Google Gemini Live, OpenAI Realtime, QwenCloud Omni Realtime, or
+directly to Google Gemini Live, OpenAI Realtime, QwenCloud Omni Realtime,
+Amazon Nova Sonic, or
 ElevenLabs Agents.
 
 Doing this has the advantage of reducing the time it takes to reply because the 
@@ -56,8 +57,8 @@ the matching Live connection is closed.
 
 The shared pipeline talks to a provider-neutral live session contract. Google
 Gemini SDK details live in `gemini.py`, OpenAI WebSocket details in `openai.py`,
-QwenCloud WebSocket details in `qwen.py`, and ElevenLabs Agents details in
-`elevenlabs.py`. Provider protocol details stay outside
+QwenCloud WebSocket details in `qwen.py`, Amazon Bedrock streaming in `nova.py`,
+and ElevenLabs Agents details in `elevenlabs.py`. Provider protocol details stay outside
 the shared STT, conversation, or session-manager code.
 
 ## Provider setup
@@ -149,6 +150,20 @@ Only Home Assistant function tools are exposed. Qwen's native web search and
 hosted MCP tools are not enabled. The Google-specific grounding, thinking, and
 affective-dialog settings are hidden for Qwen. As with other cloud providers,
 microphone audio, typed messages, tool schemas, and tool results are sent to Qwen.
+
+### Amazon Nova Sonic setup
+
+1. In Amazon Bedrock, choose a region where your account can access **Nova 2 Sonic**
+   or **Nova 2.5 Sonic**. Use an AWS IAM identity allowed to call
+   `bedrock:InvokeModel` on the selected model.
+   [Bedrock IAM permissions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_bedrock.html)
+2. Add **Gemini Live**, choose **Amazon Nova (Bedrock)**, and enter the AWS
+   access key ID and secret access key. Supply the session token if the credentials
+   are temporary and update them when they expire.
+3. Select the model, AWS region, and voice. Select **Assist** under **LLM APIs**
+   for smart-home control.
+4. Select the matching **Amazon Nova Sonic** conversation, STT, and TTS entities
+   in your Assist pipeline.
 
 ### ElevenLabs Agents setup
 

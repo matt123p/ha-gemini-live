@@ -19,6 +19,10 @@ from .const import (
     AVAILABLE_VOICES_INFO,
     CONF_AFFECTIVE_DIALOG,
     CONF_API_KEY,
+    CONF_AWS_ACCESS_KEY_ID,
+    CONF_AWS_REGION,
+    CONF_AWS_SECRET_ACCESS_KEY,
+    CONF_AWS_SESSION_TOKEN,
     CONF_DETAILED_LOGGING,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_ENCOURAGE_WEB_SEARCH,
@@ -34,6 +38,7 @@ from .const import (
     CONF_THINKING_LEVEL,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
+    CONF_TRANSCRIBE_NOVA,
     CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
     DEFAULT_AFFECTIVE_DIALOG,
@@ -50,6 +55,11 @@ from .const import (
     DEFAULT_VOICE,
     DOMAIN,
     GEMINI_4_LIVE_MODEL,
+    NOVA_AVAILABLE_MODELS,
+    NOVA_AVAILABLE_VOICES,
+    NOVA_DEFAULT_MODEL,
+    NOVA_DEFAULT_VOICE,
+    NOVA_REGIONS,
     OPENAI_AVAILABLE_MODELS,
     OPENAI_AVAILABLE_VOICES_INFO,
     OPENAI_DEFAULT_MODEL,
@@ -73,6 +83,7 @@ from .const import (
     QWEN_DEFAULT_VOICE,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
+    PROVIDER_NOVA,
     PROVIDER_PERSONAPLEX,
     SPEECH_LANGUAGE_MODELS,
     SUPPORTED_LANGUAGES,
@@ -106,6 +117,7 @@ PROVIDER_SELECTOR = selector.SelectSelector(
             selector.SelectOptionDict(value=PROVIDER_GEMINI, label="Google Gemini"),
             selector.SelectOptionDict(value=PROVIDER_OPENAI, label="OpenAI"),
             selector.SelectOptionDict(value=PROVIDER_QWEN, label="QwenCloud"),
+            selector.SelectOptionDict(value=PROVIDER_NOVA, label="Amazon Nova (Bedrock)"),
             selector.SelectOptionDict(
                 value=PROVIDER_ELEVENLABS, label="ElevenLabs Agents"
             ),
@@ -234,6 +246,7 @@ def _provider_schema(
     """
     current = config or {}
     is_gemini = provider == PROVIDER_GEMINI
+    is_nova = provider == PROVIDER_NOVA
     is_elevenlabs = provider == PROVIDER_ELEVENLABS
     is_qwen = provider == PROVIDER_QWEN
     is_openai = provider == PROVIDER_OPENAI
@@ -278,6 +291,19 @@ def _provider_schema(
         default_model = ELEVENLABS_DEFAULT_MODEL
         default_voice = ELEVENLABS_DEFAULT_VOICE
         voice_selector = _elevenlabs_voice_selector(voices or [])
+    if is_nova:
+        models = NOVA_AVAILABLE_MODELS
+        default_model = NOVA_DEFAULT_MODEL
+        default_voice = NOVA_DEFAULT_VOICE
+        voice_selector = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(value=voice, label=f"{voice} — {locale}")
+                    for voice, locale in NOVA_AVAILABLE_VOICES.items()
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
     transcribe_key = (
         CONF_TRANSCRIBE_ELEVENLABS
         if is_elevenlabs
@@ -285,24 +311,47 @@ def _provider_schema(
         if is_qwen
         else CONF_TRANSCRIBE_GPT
         if is_openai
+        else CONF_TRANSCRIBE_NOVA
+        if is_nova
         else CONF_TRANSCRIBE_GEMINI
     )
     default_transcribe = (
         DEFAULT_TRANSCRIBE_GPT if is_openai else DEFAULT_TRANSCRIBE_GEMINI
     )
 
-    api_key_field = (
-        vol.Required(CONF_API_KEY, default=current[CONF_API_KEY])
-        if CONF_API_KEY in current
-        else vol.Required(CONF_API_KEY)
-    )
-    fields: dict[vol.Marker, Any] = {
-        api_key_field: str,
-        vol.Required(
-            CONF_MODEL,
-            default=current.get(CONF_MODEL, default_model),
-        ): _model_selector(models, custom_value=is_elevenlabs),
-    }
+    fields: dict[vol.Marker, Any] = {}
+    if is_nova:
+        for key in (CONF_AWS_ACCESS_KEY_ID, CONF_AWS_SECRET_ACCESS_KEY):
+            field = vol.Required(key, default=current[key]) if key in current else vol.Required(key)
+            fields[field] = selector.TextSelector(
+                selector.TextSelectorConfig(
+                    type=selector.TextSelectorType.PASSWORD
+                    if key == CONF_AWS_SECRET_ACCESS_KEY
+                    else selector.TextSelectorType.TEXT
+                )
+            )
+        fields[
+            vol.Optional(
+                CONF_AWS_SESSION_TOKEN,
+                default="",
+                description={"suggested_value": current.get(CONF_AWS_SESSION_TOKEN, "")},
+            )
+        ] = selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        )
+        fields[
+            vol.Required(CONF_AWS_REGION, default=current.get(CONF_AWS_REGION, NOVA_REGIONS[0]))
+        ] = _model_selector(NOVA_REGIONS)
+    else:
+        api_key_field = (
+            vol.Required(CONF_API_KEY, default=current[CONF_API_KEY])
+            if CONF_API_KEY in current
+            else vol.Required(CONF_API_KEY)
+        )
+        fields[api_key_field] = str
+    fields[
+        vol.Required(CONF_MODEL, default=current.get(CONF_MODEL, default_model))
+    ] = _model_selector(models, custom_value=is_elevenlabs)
     model = current.get(CONF_MODEL, default_model)
     if is_gemini and model in SPEECH_LANGUAGE_MODELS:
         language = current.get(CONF_SPEECH_LANGUAGE, "")
@@ -732,6 +781,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             title = {
                 PROVIDER_OPENAI: "GPT Realtime",
                 PROVIDER_QWEN: "Qwen Realtime",
+                PROVIDER_NOVA: "Amazon Nova Sonic",
                 PROVIDER_PERSONAPLEX: "PersonaPlex",
             }.get(selected_provider, "Gemini Live")
             return self.async_create_entry(title=title, data=user_input)
@@ -742,6 +792,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
                 "provider": {
                     PROVIDER_OPENAI: "OpenAI",
                     PROVIDER_QWEN: "QwenCloud",
+                    PROVIDER_NOVA: "Amazon Nova (Bedrock)",
                     PROVIDER_PERSONAPLEX: "fal.ai PersonaPlex",
                 }.get(selected_provider, "Google Gemini")
             },

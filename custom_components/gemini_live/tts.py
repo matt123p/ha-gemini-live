@@ -33,9 +33,11 @@ from .const import (
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_NOVA,
     PROVIDER_ELEVENLABS,
     ELEVENLABS_SUPPORTED_LANGUAGES,
     QWEN_SUPPORTED_LANGUAGES,
+    NOVA_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
 from .runtime import AudioStream
@@ -58,6 +60,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeTTS,
         PROVIDER_QWEN: QwenRealtimeTTS,
+        PROVIDER_NOVA: NovaBedrockTTS,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsTTS,
     }.get(provider, GeminiLiveTTS)
     async_add_entities([entity_class(config_entry)])
@@ -252,6 +255,13 @@ class QwenRealtimeTTS(GeminiLiveTTS):
     integration_name = "Qwen Realtime"
 
     supported_language_codes = QWEN_SUPPORTED_LANGUAGES
+
+
+class NovaBedrockTTS(GeminiLiveTTS):
+    """Play native Amazon Nova Sonic audio using the shared TTS handoff."""
+
+    integration_name = "Amazon Nova Sonic"
+    supported_language_codes = NOVA_SUPPORTED_LANGUAGES
 
 
 class ElevenLabsAgentsTTS(GeminiLiveTTS):
