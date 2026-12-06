@@ -226,28 +226,56 @@ def test_show_text_setting_is_removed() -> None:
         assert "show_text" not in keys
 
 
-def test_thinking_level_only_shown_for_extended_thinking() -> None:
-    for model, expected in (
-        ("gemini-3.8-live-extended-thinking", True),
-        ("gemini-3.8-live", False),
-        ("gemini-3.1-flash-live-preview", False),
-    ):
-        schema = _provider_schema(PROVIDER_GEMINI, {CONF_MODEL: model})
-        keys = [marker.schema for marker in schema.schema]
-        assert (CONF_THINKING_LEVEL in keys) is expected
+@pytest.mark.parametrize(
+    ("model", "choices"),
+    [
+        (GEMINI_4_LIVE_MODEL, ["minimal", "low", "medium", "high"]),
+        ("gemini-3.8-live-extended-thinking", [DEFAULT_THINKING_LEVEL, "medium", "high"]),
+        ("gemini-3.8-live", []),
+        ("gemini-3.1-flash-live-preview", []),
+    ],
+)
+def test_thinking_levels_and_defaults_for_each_model(model, choices) -> None:
+    schema = _provider_schema(PROVIDER_GEMINI, {CONF_MODEL: model, CONF_API_KEY: "key"})
+    keys = {marker.schema for marker in schema.schema}
+    assert (CONF_THINKING_LEVEL in keys) is bool(choices)
+    if choices:
+        assert _validator(schema, CONF_THINKING_LEVEL).config["options"] == choices
+        assert schema({})[CONF_THINKING_LEVEL] == choices[0]
 
-    schema = _provider_schema(
-        PROVIDER_GEMINI,
-        {CONF_MODEL: "gemini-3.8-live-extended-thinking"},
-    )
-    result = schema(
-        {
+
+async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch) -> None:
+    entry = SimpleNamespace(
+        data={
             CONF_API_KEY: "key",
             CONF_MODEL: "gemini-3.8-live-extended-thinking",
-            CONF_VOICE: _VALID_VOICE[PROVIDER_GEMINI],
-        }
+            CONF_THINKING_LEVEL: "high",
+        },
+        options={},
     )
-    assert result[CONF_THINKING_LEVEL] == DEFAULT_THINKING_LEVEL
+    monkeypatch.setattr(GeminiLiveOptionsFlowHandler, "config_entry", entry)
+    monkeypatch.setattr("gemini_live.config_flow.llm.async_get_apis", lambda _hass: [])
+    flow = GeminiLiveOptionsFlowHandler()
+    flow.hass = SimpleNamespace()
+    flow.flow_id = "test"
+    flow.handler = "test-entry"
+
+    form = await flow.async_step_init()
+    assert form["data_schema"]({})[CONF_THINKING_LEVEL] == "high"
+    form = await flow.async_step_init(
+        form["data_schema"]({CONF_MODEL: GEMINI_4_LIVE_MODEL})
+    )
+    assert form["data_schema"]({})[CONF_THINKING_LEVEL] == "minimal"
+
+    form = await flow.async_step_init(
+        form["data_schema"]({CONF_MODEL: "gemini-3.8-live-extended-thinking"})
+    )
+    assert form["data_schema"]({})[CONF_THINKING_LEVEL] == DEFAULT_THINKING_LEVEL
+
+    result = await flow.async_step_init(
+        form["data_schema"]({CONF_THINKING_LEVEL: "medium"})
+    )
+    assert result["data"][CONF_THINKING_LEVEL] == "medium"
 
 
 def test_model_change_refreshes_before_model_specific_settings() -> None:

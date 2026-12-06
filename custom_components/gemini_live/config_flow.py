@@ -54,7 +54,9 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_VOICE,
     DOMAIN,
+    GEMINI_4_DEFAULT_THINKING_LEVEL,
     GEMINI_4_LIVE_MODEL,
+    GEMINI_4_THINKING_LEVELS,
     NOVA_AVAILABLE_MODELS,
     NOVA_AVAILABLE_VOICES,
     NOVA_DEFAULT_MODEL,
@@ -534,19 +536,17 @@ def _provider_schema(
                 ),
             )
         ] = selector.BooleanSelector()
-    if (
-        provider == PROVIDER_GEMINI
-        and supports_thinking_level(current.get(CONF_MODEL))
-    ):
+    if is_gemini and supports_thinking_level(model):
+        thinking_levels = THINKING_LEVELS
+        thinking_level = current.get(CONF_THINKING_LEVEL, DEFAULT_THINKING_LEVEL)
+        if model == GEMINI_4_LIVE_MODEL:
+            thinking_levels = GEMINI_4_THINKING_LEVELS
+            thinking_level = current.get(CONF_THINKING_LEVEL)
+            if thinking_level not in thinking_levels:
+                thinking_level = GEMINI_4_DEFAULT_THINKING_LEVEL
         fields[
-            vol.Optional(
-                CONF_THINKING_LEVEL,
-                default=current.get(
-                    CONF_THINKING_LEVEL,
-                    DEFAULT_THINKING_LEVEL,
-                ),
-            )
-        ] = _model_selector(THINKING_LEVELS)
+            vol.Optional(CONF_THINKING_LEVEL, default=thinking_level)
+        ] = _model_selector(thinking_levels)
     return vol.Schema(fields)
 
 
@@ -582,6 +582,7 @@ class _GeminiSpeechFlow:
     _gemini_catalog_key: str | None = None
     _gemini_voice_catalog: list[GeminiVoice]
     _gemini_voice_filter: tuple[str, str] | None = None
+    _displayed_model: str | None = None
 
     async def _async_gemini_form(
         self,
@@ -591,7 +592,13 @@ class _GeminiSpeechFlow:
     ) -> config_entries.ConfigFlowResult | None:
         """Refresh model settings and only accept a voice from the current picker."""
         settings = {**current} if user_input is None else {**user_input}
-        model = settings.get(CONF_MODEL)
+        model = settings.get(CONF_MODEL, DEFAULT_MODEL)
+        if (
+            self._displayed_model is not None
+            and model != self._displayed_model
+            and GEMINI_4_LIVE_MODEL in (model, self._displayed_model)
+        ):
+            settings.pop(CONF_THINKING_LEVEL, None)
         refresh = user_input is None or _needs_model_specific_refresh(settings)
         language = (
             settings.get(CONF_SPEECH_LANGUAGE, "").strip()
@@ -654,6 +661,7 @@ class _GeminiSpeechFlow:
             user_input[CONF_SPEECH_LANGUAGE] = language
             user_input[CONF_USE_EXTENDED_VOICES] = extended
             return None
+        self._displayed_model = model
         return self.async_show_form(
             step_id=step_id,
             data_schema=_provider_schema(

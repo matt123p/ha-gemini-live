@@ -154,6 +154,8 @@ AVAILABLE_MODELS = [
 ]
 
 THINKING_LEVELS = ["low", "medium", "high"]
+GEMINI_4_DEFAULT_THINKING_LEVEL = "minimal"
+GEMINI_4_THINKING_LEVELS = [GEMINI_4_DEFAULT_THINKING_LEVEL, *THINKING_LEVELS]
 
 SPEECH_LANGUAGE_MODELS = {
     GEMINI_4_LIVE_MODEL,
@@ -164,7 +166,7 @@ SPEECH_LANGUAGE_MODELS = {
 
 def supports_thinking_level(model: str | None) -> bool:
     """Return whether a model exposes configurable background reasoning."""
-    return model == EXTENDED_THINKING_MODEL
+    return model in (GEMINI_4_LIVE_MODEL, EXTENDED_THINKING_MODEL)
 
 
 # Model generations that expose the affective-dialog setting. Affective

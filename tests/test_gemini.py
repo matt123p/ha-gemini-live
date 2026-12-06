@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
+import pytest
 from google.genai import types
 
 from gemini_live.gemini import (
@@ -226,18 +227,35 @@ def test_gemini_config_38_live_tools_opt_into_blocking_behaviour():
     }
 
 
-def test_gemini_config_extended_thinking_uses_non_blocking_tools():
+@pytest.mark.parametrize(
+    ("model", "level", "expected_level", "behavior"),
+    [
+        ("gemini-4-live", None, None, "BLOCKING"),
+        ("gemini-4-live", "minimal", None, "BLOCKING"),
+        ("gemini-4-live", "low", "low", "NON_BLOCKING"),
+        ("gemini-4-live", "medium", "medium", "NON_BLOCKING"),
+        ("gemini-4-live", "high", "high", "NON_BLOCKING"),
+        ("gemini-3.8-live-extended-thinking", None, "low", "NON_BLOCKING"),
+        ("gemini-3.8-live-extended-thinking", "high", "high", "NON_BLOCKING"),
+        ("gemini-3.8-live", "high", None, "BLOCKING"),
+    ],
+)
+def test_gemini_config_thinking_levels_and_tool_behavior(
+    model, level, expected_level, behavior
+):
     config = _gemini_config(
         _make_config(
-            model="gemini-3.8-live-extended-thinking",
-            thinking_level="high",
+            model=model,
+            thinking_level=level,
             tools=[LiveTool("my_tool", "does things")],
         )
     )
 
     declaration = config["tools"][0]["function_declarations"][0]
-    assert declaration["behavior"] == "NON_BLOCKING"
-    assert config["thinking_config"] == {"thinking_level": "high"}
+    assert declaration["behavior"] == behavior
+    assert config.get("thinking_config") == (
+        {"thinking_level": expected_level} if expected_level else None
+    )
 
 
 def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
@@ -247,7 +265,7 @@ def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
             voice="en-gb-storyteller-4",
             speech_language="en-GB",
             use_extended_voices=True,
-            thinking_level="high",
+            thinking_level="minimal",
             tools=[LiveTool("my_tool", "does things")],
         )
     )
@@ -428,7 +446,11 @@ async def test_gemini_plain_turn_complete_remains_terminal_marker():
     assert events == [LiveEvent(turn_complete=True)]
 
 
-async def test_extended_thinking_waits_until_interaction_is_idle():
+@pytest.mark.parametrize(
+    ("model", "expected_receives"),
+    [("gemini-4-live", 3), ("gemini-3.8-live-extended-thinking", 2)],
+)
+async def test_gemini_4_thinking_tracks_status_across_utterances(model, expected_receives):
     sdk_session = _TurnBoundedFakeSDKSession(
         [
             [
@@ -440,21 +462,23 @@ async def test_extended_thinking_waits_until_interaction_is_idle():
                 )
             ],
             [
+                _sdk_response(_server_content(turn_complete=True)),
+            ],
+            [
                 _sdk_response(
                     _server_content(
-                        turn_complete=True,
                         interaction_status="IDLE",
                     ),
                 )
             ],
         ]
     )
-    session = GeminiLiveSession(sdk_session, extended_thinking=True)
-
-    events = await _collect(session)
+    client = GeminiLiveClient(_FakeSDKClient(sdk_session))
+    async with client.connect(_make_config(model=model, thinking_level="medium")) as session:
+        events = await _collect(session)
 
     assert events == [LiveEvent(turn_complete=True)]
-    assert sdk_session.receive_count == 2
+    assert sdk_session.receive_count == expected_receives
 
 
 async def test_gemini_server_content_without_interrupted_attribute():

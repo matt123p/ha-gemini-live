@@ -10,9 +10,11 @@ All notable changes to Gemini Live for Home Assistant are documented here.
   uses AWS IAM credentials and a supported Bedrock region.
   [Issue #23](https://github.com/matt123p/ha-gemini-live/issues/23)
 
-- Added Gemini 4 Live in its fast default mode. Added an optional speech
-  language or region dropdown for Gemini 4 Live and Gemini 3.8 Live, with a
-  **Use Gemini's default** option to clear the selection. The opt-in extended
+- Added Gemini 4 Live with **Minimal** (the fast default), **Low**, **Medium**,
+  and **High** thinking levels. With background thinking enabled, Assist keeps
+  the turn open through interim spoken updates while Gemini finishes reasoning.
+  The speech language or region dropdown for Gemini 4 Live and Gemini 3.8 Live
+  includes **Use Gemini's default** to clear the selection. The opt-in extended
   voice library on Gemini 4 Live filters voices by the selected language or
   region. [Issue #24](https://github.com/matt123p/ha-gemini-live/issues/24)
 

@@ -15,6 +15,7 @@ from .const import (
     EXTENDED_THINKING_MODEL,
     GEMINI_4_LIVE_MODEL,
     SPEECH_LANGUAGE_MODELS,
+    THINKING_LEVELS,
     supports_affective_dialog,
 )
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
@@ -33,9 +34,8 @@ _SUPPORTED_SCHEMA_KEYS = {
 }
 
 # Model generations whose default function-calling mode is asynchronous
-# (NON_BLOCKING). The integration executes tools synchronously inside its
-# receive loop, so its tool declarations must opt back into BLOCKING
-# behaviour on these models.
+# (NON_BLOCKING). Opt into BLOCKING for fast sessions. Background thinking
+# requires NON_BLOCKING declarations and uses a separate interaction lifecycle.
 _ASYNC_FUNCTION_CALLING_MODEL_PREFIXES = ("gemini-3.8", GEMINI_4_LIVE_MODEL)
 
 
@@ -124,12 +124,18 @@ class GeminiLiveClient:
 
 class _GeminiConnect:
     def __init__(self, client: Any, config: LiveConfig) -> None:
+        session_config = _gemini_config(config)
         self._context: AbstractAsyncContextManager[Any] = client.aio.live.connect(
             model=config.model,
-            config=_gemini_config(config),
+            config=session_config,
         )
         self._support_barge_in = config.support_barge_in
-        self._extended_thinking = config.model == EXTENDED_THINKING_MODEL
+        self._gemini_4_thinking = (
+            config.model == GEMINI_4_LIVE_MODEL and "thinking_config" in session_config
+        )
+        self._extended_thinking = (
+            config.model == EXTENDED_THINKING_MODEL or self._gemini_4_thinking
+        )
         self._session: GeminiLiveSession | None = None
 
     async def __aenter__(self) -> GeminiLiveSession:
@@ -137,6 +143,7 @@ class _GeminiConnect:
             await self._context.__aenter__(),
             support_barge_in=self._support_barge_in,
             extended_thinking=self._extended_thinking,
+            gemini_4_thinking=self._gemini_4_thinking,
         )
         return self._session
 
@@ -152,10 +159,12 @@ class GeminiLiveSession:
         session: Any,
         support_barge_in: bool = False,
         extended_thinking: bool = False,
+        gemini_4_thinking: bool = False,
     ) -> None:
         self._session = session
         self._support_barge_in = support_barge_in
         self._extended_thinking = extended_thinking
+        self._gemini_4_thinking = gemini_4_thinking
         self._audio_activity_started = False
         # Describes the most recent client message handed to the provider, so
         # a transport failure can be attributed to the message that likely
@@ -230,12 +239,22 @@ class GeminiLiveSession:
         )
 
     async def receive(self) -> AsyncIterator[LiveEvent]:
+        last_interaction_status = None
         while True:
             interrupted_turn = False
             receive_next_turn = False
             async for response in self._session.receive():
-                interaction_status = _interaction_status(response)
-                interaction_in_progress = interaction_status == "IN_PROGRESS"
+                status = _interaction_status(response)
+                became_idle = False
+                if self._gemini_4_thinking:
+                    became_idle = (
+                        last_interaction_status == "IN_PROGRESS" and status == "IDLE"
+                    )
+                    # Gemini 4 can omit status while the same interaction is active.
+                    if status in ("IN_PROGRESS", "IDLE"):
+                        last_interaction_status = status
+                    status = last_interaction_status
+                interaction_in_progress = status == "IN_PROGRESS"
                 if response.tool_call:
                     yield LiveEvent(
                         tool_calls=[
@@ -277,8 +296,9 @@ class GeminiLiveSession:
                             self._extended_thinking
                             and (interrupted_turn or interaction_in_progress)
                         )
-                    terminal_turn = bool(content.turn_complete) and not (
-                        self._extended_thinking and interaction_in_progress
+                    terminal_turn = became_idle or (
+                        bool(content.turn_complete)
+                        and not (self._extended_thinking and interaction_in_progress)
                     )
                     if interrupted or terminal_turn:
                         # A single server message may carry both flags; one
@@ -355,12 +375,16 @@ def _gemini_config(config: LiveConfig) -> dict[str, Any]:
         result["thinking_config"] = {
             "thinking_level": config.thinking_level or DEFAULT_THINKING_LEVEL
         }
+    elif (
+        config.model == GEMINI_4_LIVE_MODEL and config.thinking_level in THINKING_LEVELS
+    ):
+        result["thinking_config"] = {"thinking_level": config.thinking_level}
     if config.search_grounding:
         result.setdefault("tools", []).append({"google_search": {}})
     if config.tools:
         behavior = (
             "NON_BLOCKING"
-            if config.model == EXTENDED_THINKING_MODEL
+            if "thinking_config" in result
             else "BLOCKING" if _uses_async_function_calling(config.model) else None
         )
         result.setdefault("tools", []).extend(
