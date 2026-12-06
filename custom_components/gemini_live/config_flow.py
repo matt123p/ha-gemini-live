@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -14,6 +15,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .compat import supports_tts_interruption
 from .const import (
     AVAILABLE_MODELS,
+    AVAILABLE_VOICES,
     AVAILABLE_VOICES_INFO,
     CONF_AFFECTIVE_DIALOG,
     CONF_API_KEY,
@@ -26,11 +28,13 @@ from .const import (
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
+    CONF_SPEECH_LANGUAGE,
     CONF_SUPPORT_BARGE_IN,
     CONF_SYSTEM_INSTRUCTION,
     CONF_THINKING_LEVEL,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
+    CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
@@ -45,6 +49,7 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_VOICE,
     DOMAIN,
+    GEMINI_4_LIVE_MODEL,
     OPENAI_AVAILABLE_MODELS,
     OPENAI_AVAILABLE_VOICES_INFO,
     OPENAI_DEFAULT_MODEL,
@@ -69,6 +74,8 @@ from .const import (
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_PERSONAPLEX,
+    SPEECH_LANGUAGE_MODELS,
+    SUPPORTED_LANGUAGES,
     THINKING_LEVELS,
     supports_affective_dialog,
     supports_thinking_level,
@@ -80,8 +87,18 @@ from .elevenlabs import (
     async_list_voices,
     async_update_agent,
 )
+from .gemini import GeminiVoice, async_list_gemini_voices
 
 _LOGGER = logging.getLogger(__name__)
+_SPEECH_LANGUAGE_TAG = re.compile(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*")
+_GEMINI_DEFAULT_LANGUAGE = "_default"
+_GEMINI_SPEECH_LOCALES = {
+    *SUPPORTED_LANGUAGES,
+    "pt-BR",
+    "pt-PT",
+    "zh-Hans",
+    "zh-Hant",
+}
 
 PROVIDER_SELECTOR = selector.SelectSelector(
     selector.SelectSelectorConfig(
@@ -206,6 +223,9 @@ def _provider_schema(
     config: dict[str, Any] | None = None,
     hass: HomeAssistant | None = None,
     voices: list[tuple[str, str]] | None = None,
+    *,
+    gemini_voices: list[GeminiVoice] | None = None,
+    gemini_voice_catalog: list[GeminiVoice] | None = None,
 ) -> vol.Schema:
     """Build a provider-specific setup/options schema.
 
@@ -213,6 +233,7 @@ def _provider_schema(
     once ``voices`` were fetched with the entered API key.
     """
     current = config or {}
+    is_gemini = provider == PROVIDER_GEMINI
     is_elevenlabs = provider == PROVIDER_ELEVENLABS
     is_qwen = provider == PROVIDER_QWEN
     is_openai = provider == PROVIDER_OPENAI
@@ -282,13 +303,73 @@ def _provider_schema(
             default=current.get(CONF_MODEL, default_model),
         ): _model_selector(models, custom_value=is_elevenlabs),
     }
-    if not is_elevenlabs or voices is not None:
+    model = current.get(CONF_MODEL, default_model)
+    if is_gemini and model in SPEECH_LANGUAGE_MODELS:
+        language = current.get(CONF_SPEECH_LANGUAGE, "")
+        locales = _GEMINI_SPEECH_LOCALES | {
+            voice.language for voice in gemini_voice_catalog or [] if voice.language
+        }
+        if language:
+            locales.add(language)
         fields[
             vol.Required(
-                CONF_VOICE,
-                default=current.get(CONF_VOICE, default_voice),
+                CONF_SPEECH_LANGUAGE, default=language or _GEMINI_DEFAULT_LANGUAGE
             )
-        ] = voice_selector
+        ] = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(
+                        value=_GEMINI_DEFAULT_LANGUAGE, label="Use Gemini's default"
+                    ),
+                    *(
+                        selector.SelectOptionDict(value=locale, label=locale)
+                        for locale in sorted(locales)
+                    ),
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
+    if is_gemini and model == GEMINI_4_LIVE_MODEL:
+        fields[
+            vol.Optional(
+                CONF_USE_EXTENDED_VOICES,
+                default=current.get(CONF_USE_EXTENDED_VOICES, False),
+            )
+        ] = selector.BooleanSelector()
+    if (
+        is_gemini
+        and model == GEMINI_4_LIVE_MODEL
+        and current.get(CONF_USE_EXTENDED_VOICES)
+    ):
+        if gemini_voices:
+            voice_ids = {voice.id for voice in gemini_voices}
+            selected_voice = current.get(CONF_VOICE)
+            voice_field = (
+                vol.Required(CONF_VOICE, default=selected_voice)
+                if selected_voice in voice_ids
+                else vol.Required(CONF_VOICE)
+            )
+            fields[voice_field] = selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[
+                        selector.SelectOptionDict(
+                            value=voice.id,
+                            label=(
+                                f"{voice.name} ({voice.id})"
+                                if voice.name != voice.id
+                                else voice.id
+                            ),
+                        )
+                        for voice in gemini_voices
+                    ],
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            )
+    elif not is_elevenlabs or voices is not None:
+        selected_voice = current.get(CONF_VOICE, default_voice)
+        if is_gemini and selected_voice not in AVAILABLE_VOICES:
+            selected_voice = default_voice
+        fields[vol.Required(CONF_VOICE, default=selected_voice)] = voice_selector
     fields |= {
         vol.Optional(
             CONF_SYSTEM_INSTRUCTION,
@@ -438,8 +519,107 @@ def _needs_model_specific_refresh(user_input: dict[str, Any]) -> bool:
     """Return whether a newly selected model needs its settings form shown."""
     model = user_input.get(CONF_MODEL)
     return (
-        supports_thinking_level(model) and CONF_THINKING_LEVEL not in user_input
-    ) or (supports_affective_dialog(model) and CONF_AFFECTIVE_DIALOG not in user_input)
+        (supports_thinking_level(model) and CONF_THINKING_LEVEL not in user_input)
+        or (supports_affective_dialog(model) and CONF_AFFECTIVE_DIALOG not in user_input)
+        or (model in SPEECH_LANGUAGE_MODELS and CONF_SPEECH_LANGUAGE not in user_input)
+        or (model == GEMINI_4_LIVE_MODEL and CONF_USE_EXTENDED_VOICES not in user_input)
+    )
+
+
+class _GeminiSpeechFlow:
+    """Keep the optional voice catalog and the last displayed filter per flow."""
+
+    hass: HomeAssistant
+    _gemini_catalog_key: str | None = None
+    _gemini_voice_catalog: list[GeminiVoice]
+    _gemini_voice_filter: tuple[str, str] | None = None
+
+    async def _async_gemini_form(
+        self,
+        step_id: str,
+        user_input: dict[str, Any] | None,
+        current: dict[str, Any],
+    ) -> config_entries.ConfigFlowResult | None:
+        """Refresh model settings and only accept a voice from the current picker."""
+        settings = {**current} if user_input is None else {**user_input}
+        model = settings.get(CONF_MODEL)
+        refresh = user_input is None or _needs_model_specific_refresh(settings)
+        language = (
+            settings.get(CONF_SPEECH_LANGUAGE, "").strip()
+            if model in SPEECH_LANGUAGE_MODELS
+            else ""
+        )
+        if language == _GEMINI_DEFAULT_LANGUAGE:
+            language = ""
+        extended = model == GEMINI_4_LIVE_MODEL and settings.get(
+            CONF_USE_EXTENDED_VOICES, False
+        )
+        settings[CONF_SPEECH_LANGUAGE] = language
+        settings[CONF_USE_EXTENDED_VOICES] = extended
+        errors: dict[str, str] = {}
+        if language and not _SPEECH_LANGUAGE_TAG.fullmatch(language):
+            errors[CONF_SPEECH_LANGUAGE] = "invalid_speech_language"
+
+        voices = None
+        catalog = None
+        voice_filter = None
+        if extended:
+            api_key = settings[CONF_API_KEY]
+            voice_filter = (api_key, language.casefold())
+            if not errors:
+                try:
+                    if self._gemini_catalog_key != api_key:
+                        self._gemini_voice_catalog = await async_list_gemini_voices(
+                            self.hass, api_key
+                        )
+                        self._gemini_catalog_key = api_key
+                except Exception as exc:
+                    _LOGGER.debug(
+                        "Could not load Gemini voices (%s)", type(exc).__name__
+                    )
+                    errors["base"] = "gemini_voice_catalog_unavailable"
+                else:
+                    catalog = self._gemini_voice_catalog
+                    voices = [
+                        voice
+                        for voice in catalog
+                        if voice.supports_language(language)
+                    ]
+                    if not voices:
+                        errors["base"] = "gemini_no_voices"
+
+        refresh = (
+            refresh
+            or voice_filter != self._gemini_voice_filter
+            or (not extended and CONF_VOICE not in settings)
+        )
+        self._gemini_voice_filter = voice_filter if voices else None
+        if (
+            not refresh
+            and voices
+            and all(voice.id != settings.get(CONF_VOICE) for voice in voices)
+        ):
+            errors[CONF_VOICE] = "gemini_invalid_voice"
+        if user_input is not None and not refresh and not errors:
+            # Empty/false values override older settings stored in entry data.
+            user_input[CONF_SPEECH_LANGUAGE] = language
+            user_input[CONF_USE_EXTENDED_VOICES] = extended
+            return None
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=_provider_schema(
+                PROVIDER_GEMINI,
+                settings,
+                self.hass,
+                gemini_voices=voices,
+                gemini_voice_catalog=catalog,
+            ),
+            errors=errors,
+            description_placeholders=(
+                {"provider": "Google Gemini"} if step_id == "provider" else None
+            ),
+        )
+        return None
 
 
 async def _async_elevenlabs_step(
@@ -501,7 +681,7 @@ def _elevenlabs_form(
     )
 
 
-class GeminiLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=DOMAIN):
     """Configure a realtime voice provider."""
 
     VERSION = 1
@@ -542,17 +722,10 @@ class GeminiLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     title="ElevenLabs Agents", data=data
                 ),
             )
+        if selected_provider == PROVIDER_GEMINI:
+            if form := await self._async_gemini_form("provider", user_input, {}):
+                return form
         if user_input is not None:
-            if _needs_model_specific_refresh(user_input):
-                return self.async_show_form(
-                    step_id="provider",
-                    data_schema=_provider_schema(
-                        selected_provider, user_input, self.hass
-                    ),
-                    description_placeholders={
-                        "provider": "Google Gemini",
-                    },
-                )
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = selected_provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
@@ -590,12 +763,10 @@ class GeminiLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     entry, data_updates=data, options={}
                 ),
             )
+        if provider == PROVIDER_GEMINI:
+            if form := await self._async_gemini_form("reconfigure", user_input, config):
+                return form
         if user_input is not None:
-            if _needs_model_specific_refresh(user_input):
-                return self.async_show_form(
-                    step_id="reconfigure",
-                    data_schema=_provider_schema(provider, user_input, self.hass),
-                )
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
@@ -618,7 +789,7 @@ class GeminiLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return GeminiLiveOptionsFlowHandler()
 
 
-class GeminiLiveOptionsFlowHandler(config_entries.OptionsFlow):
+class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow):
     """Manage live provider options."""
 
     async def async_step_init(self, user_input=None):
@@ -634,12 +805,10 @@ class GeminiLiveOptionsFlowHandler(config_entries.OptionsFlow):
                 self.config_entry.title,
                 lambda data: self.async_create_entry(title="", data=data),
             )
+        if provider == PROVIDER_GEMINI:
+            if form := await self._async_gemini_form("init", user_input, config):
+                return form
         if user_input is not None:
-            if _needs_model_specific_refresh(user_input):
-                return self.async_show_form(
-                    step_id="init",
-                    data_schema=_provider_schema(provider, user_input, self.hass),
-                )
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")

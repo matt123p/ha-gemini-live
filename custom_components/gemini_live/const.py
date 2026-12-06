@@ -6,6 +6,8 @@ CONF_API_KEY = "api_key"
 CONF_PROVIDER = "provider"
 CONF_MODEL = "model"
 CONF_VOICE = "voice"
+CONF_SPEECH_LANGUAGE = "speech_language"
+CONF_USE_EXTENDED_VOICES = "use_extended_voices"
 CONF_SYSTEM_INSTRUCTION = "system_instruction"
 CONF_DETAILED_LOGGING = "detailed_logging"
 CONF_TRANSCRIBE_GEMINI = "transcribe_gemini"
@@ -109,15 +111,23 @@ ELEVENLABS_SYSTEM_INSTRUCTION = (
     "questions unless you need information to complete the request."
 )
 
+GEMINI_4_LIVE_MODEL = "gemini-4-live"
+EXTENDED_THINKING_MODEL = "gemini-3.8-live-extended-thinking"
 AVAILABLE_MODELS = [
+    GEMINI_4_LIVE_MODEL,
     "gemini-3.8-live",
-    "gemini-3.8-live-extended-thinking",
+    EXTENDED_THINKING_MODEL,
     "gemini-3.1-flash-live-preview",
     "gemini-2.5-flash-native-audio-preview-12-2025",
 ]
 
-EXTENDED_THINKING_MODEL = "gemini-3.8-live-extended-thinking"
 THINKING_LEVELS = ["low", "medium", "high"]
+
+SPEECH_LANGUAGE_MODELS = {
+    GEMINI_4_LIVE_MODEL,
+    "gemini-3.8-live",
+    EXTENDED_THINKING_MODEL,
+}
 
 
 def supports_thinking_level(model: str | None) -> bool:
@@ -177,7 +187,7 @@ PERSONAPLEX_AVAILABLE_VOICES_INFO: list[tuple[str, str]] = [
 
 # Languages supported by Gemini native audio models.
 # Source: https://ai.google.dev/gemini-api/docs/speech-generation#supported-languages
-# en-US is retained as a Home Assistant pipeline compatibility alias for English.
+# Regional English codes are also exposed for Home Assistant pipeline compatibility.
 SUPPORTED_LANGUAGES = [
     "af",
     "am",
@@ -194,6 +204,12 @@ SUPPORTED_LANGUAGES = [
     "de",
     "el",
     "en",
+    "en-AU",
+    "en-GB",
+    "en-IE",
+    "en-IN",
+    "en-NG",
+    "en-SG",
     "en-US",
     "es",
     "et",

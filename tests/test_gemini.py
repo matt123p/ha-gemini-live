@@ -10,8 +10,10 @@ from google.genai import types
 from gemini_live.gemini import (
     GeminiLiveClient,
     GeminiLiveSession,
+    GeminiVoice,
     _gemini_config,
     async_create_gemini_client,
+    async_list_gemini_voices,
 )
 from gemini_live.live import LiveConfig, LiveEvent, LiveTool
 
@@ -236,6 +238,68 @@ def test_gemini_config_extended_thinking_uses_non_blocking_tools():
     declaration = config["tools"][0]["function_declarations"][0]
     assert declaration["behavior"] == "NON_BLOCKING"
     assert config["thinking_config"] == {"thinking_level": "high"}
+
+
+def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
+    config = _gemini_config(
+        _make_config(
+            model="gemini-4-live",
+            voice="en-gb-storyteller-4",
+            speech_language="en-GB",
+            use_extended_voices=True,
+            thinking_level="high",
+            tools=[LiveTool("my_tool", "does things")],
+        )
+    )
+
+    assert config["speech_config"] == {
+        "voice_config": {"voice": "en-gb-storyteller-4"},
+        "language_code": "en-GB",
+    }
+    assert "thinking_config" not in config
+    assert config["tools"][0]["function_declarations"][0]["behavior"] == "BLOCKING"
+
+
+def test_gemini_speech_locale_is_optional_and_gated_by_model():
+    for model, language, expected in (
+        ("gemini-4-live", "", {}),
+        ("gemini-3.8-live", "en-AU", {"language_code": "en-AU"}),
+        ("gemini-3.8-live-extended-thinking", "en-GB", {"language_code": "en-GB"}),
+        ("gemini-2.5-flash-native-audio-preview-12-2025", "en-AU", {}),
+    ):
+        config = _gemini_config(
+            _make_config(model=model, voice="Puck", speech_language=language)
+        )
+        assert config["speech_config"] == {
+            "voice_config": {"prebuilt_voice_config": {"voice_name": "Puck"}},
+            **expected,
+        }
+
+
+async def test_gemini_voice_catalog_fetches_all_prebuilt_pages(monkeypatch):
+    client = SimpleNamespace(aio=AsyncMock(), close=lambda: None)
+    voice = SimpleNamespace(
+        id="en-gb-storyteller-4", display_name="Storyteller", language_code="en-GB"
+    )
+    voice_list = AsyncMock(
+        side_effect=[
+            SimpleNamespace(voices=[], next_page_token="next"),
+            SimpleNamespace(voices=[voice], next_page_token=None),
+        ]
+    )
+    client.aio.__aenter__.return_value = SimpleNamespace(
+        voices=SimpleNamespace(list=voice_list)
+    )
+    monkeypatch.setattr("google.genai.Client", lambda **kwargs: client)
+    hass = SimpleNamespace(async_add_executor_job=AsyncMock(side_effect=lambda job: job()))
+
+    assert await async_list_gemini_voices(hass, "key") == [
+        GeminiVoice("en-gb-storyteller-4", "Storyteller", "en-GB")
+    ]
+    assert voice_list.await_args_list == [
+        call(type_=["prebuilt"], page_size=1000, page_token=None),
+        call(type_=["prebuilt"], page_size=1000, page_token="next"),
+    ]
 
 
 def test_gemini_config_search_grounding_combines_with_function_tools():

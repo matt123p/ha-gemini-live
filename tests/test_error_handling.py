@@ -14,10 +14,14 @@ from gemini_live.stt import (
     GeminiLiveSTT,
     _QUOTA_USER_MESSAGE,
     _SPENDING_CAP_USER_MESSAGE,
+    _async_load_selected_llm_apis,
     _is_connection_closed_ok,
     _user_visible_api_error,
 )
 from homeassistant.components.stt import SpeechResultState
+from homeassistant.core import Context
+from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import llm
 
 from test_stt_barge_in import (
     AUDIO_A,
@@ -30,6 +34,41 @@ from test_stt_barge_in import (
     _make_entity,
     _metadata,
 )
+
+
+@pytest.mark.parametrize("available", [[], ["devices"], ["devices", "other"]])
+async def test_llm_api_rejection_keeps_only_available_selected_apis(
+    available, caplog
+):
+    hass = FakeHass()
+    context = llm.LLMContext(
+        platform="gemini_live",
+        context=Context(),
+        language="en",
+        assistant="conversation",
+        device_id=None,
+    )
+
+    class TestAPI(llm.API):
+        async def async_get_api_instance(self, llm_context):
+            assert llm_context is context
+            if self.id not in available:
+                raise Unauthorized()
+            return llm.APIInstance(self, f"Instructions for {self.id}", context, [])
+
+    selected = ["restricted", *(available or ["offline"])]
+    for api_id in selected:
+        llm.async_register_api(hass, TestAPI(hass=hass, id=api_id, name=api_id))
+
+    if available:
+        result = await _async_load_selected_llm_apis(hass, selected, context)
+        assert result.llm_context is context
+        for api_id in available:
+            assert f"Instructions for {api_id}" in result.api_prompt
+    else:
+        with pytest.raises(Unauthorized):
+            await _async_load_selected_llm_apis(hass, selected, context)
+    assert "Home Assistant LLM API restricted" in caplog.text
 
 
 def test_normal_close_recognizes_sdk_wrapper_and_exception_chain():

@@ -2,6 +2,14 @@
 
 All notable changes to Gemini Live for Home Assistant are documented here.
 
+## Unreleased
+
+- Added Gemini 4 Live in its fast default mode. Added an optional speech
+  language or region dropdown for Gemini 4 Live and Gemini 3.8 Live, with a
+  **Use Gemini's default** option to clear the selection. The opt-in extended
+  voice library on Gemini 4 Live filters voices by the selected language or
+  region. [Issue #24](https://github.com/matt123p/ha-gemini-live/issues/24)
+
 ## 1.0.13
 
 - Added an optional **Listen for a follow-up only when the model needs more info**

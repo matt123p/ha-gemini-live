@@ -2,10 +2,14 @@
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
+import pytest
 import voluptuous as vol
 from homeassistant.const import CONF_LLM_HASS_API
 from gemini_live.config_flow import (
+    GeminiLiveConfigFlow,
+    GeminiLiveOptionsFlowHandler,
     _needs_model_specific_refresh,
     _provider_schema,
     _strip_unsupported_settings,
@@ -17,18 +21,22 @@ from gemini_live.const import (
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
     CONF_ENABLE_SOUND_RESPONSES,
+    CONF_SPEECH_LANGUAGE,
     CONF_SUPPORT_BARGE_IN,
     CONF_THINKING_LEVEL,
+    CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SEARCH_GROUNDING,
     DEFAULT_THINKING_LEVEL,
     DEFAULT_SUPPORT_BARGE_IN,
+    GEMINI_4_LIVE_MODEL,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_PERSONAPLEX,
 )
+from gemini_live.gemini import GeminiVoice
 
 _VALID_VOICE = {PROVIDER_GEMINI: "Puck", PROVIDER_OPENAI: "marin"}
 
@@ -51,6 +59,7 @@ def test_gemini_models_use_dropdown_and_include_extended_thinking() -> None:
     model_selector = _validator(schema, CONF_MODEL)
 
     assert model_selector.config["mode"] == "dropdown"
+    assert GEMINI_4_LIVE_MODEL in _available_models(schema)
     assert "gemini-3.8-live-extended-thinking" in _available_models(schema)
 
 
@@ -246,6 +255,7 @@ def test_model_change_refreshes_before_model_specific_settings() -> None:
     assert _needs_model_specific_refresh(extended)
 
     extended[CONF_THINKING_LEVEL] = "medium"
+    extended[CONF_SPEECH_LANGUAGE] = ""
     assert not _needs_model_specific_refresh(extended)
 
     native_audio = {CONF_MODEL: "gemini-2.5-flash-native-audio-preview-12-2025"}
@@ -253,6 +263,103 @@ def test_model_change_refreshes_before_model_specific_settings() -> None:
 
     native_audio[CONF_AFFECTIVE_DIALOG] = True
     assert not _needs_model_specific_refresh(native_audio)
+
+
+@pytest.mark.asyncio
+async def test_gemini_extended_picker_refreshes_when_speech_locale_changes(
+    monkeypatch,
+) -> None:
+    fetch_voices = AsyncMock(
+        return_value=[
+            GeminiVoice("en-gb-storyteller", "Storyteller", "en-GB"),
+            GeminiVoice("en-us-advisor", "Advisor", "en-US"),
+            GeminiVoice("fr-fr-narrator", "Narrator", "fr-FR"),
+        ]
+    )
+    monkeypatch.setattr("gemini_live.config_flow.async_list_gemini_voices", fetch_voices)
+    monkeypatch.setattr("gemini_live.config_flow.llm.async_get_apis", lambda _hass: [])
+    flow = GeminiLiveConfigFlow()
+    flow.hass = SimpleNamespace()
+    flow.context = {"source": "user"}
+    flow.flow_id = "test"
+    flow.handler = "gemini_live"
+    initial = await flow.async_step_provider(provider=PROVIDER_GEMINI)
+    settings = initial["data_schema"](
+        {CONF_API_KEY: "key", CONF_MODEL: GEMINI_4_LIVE_MODEL, CONF_VOICE: "Puck"}
+    )
+    form = await flow.async_step_provider(settings)
+    fetch_voices.assert_not_awaited()
+    settings = form["data_schema"](
+        {CONF_USE_EXTENDED_VOICES: True, CONF_SPEECH_LANGUAGE: "en-GB"}
+    )
+    form = await flow.async_step_provider(settings)
+    voice_selector = _validator(form["data_schema"], CONF_VOICE)
+    assert [option["value"] for option in voice_selector.config["options"]] == [
+        "en-gb-storyteller"
+    ]
+    language_selector = _validator(form["data_schema"], CONF_SPEECH_LANGUAGE)
+    assert language_selector.config["mode"] == "dropdown"
+    assert language_selector("fr-FR") == "fr-FR"
+    with pytest.raises(vol.Invalid):
+        language_selector("invalid-region")
+    with pytest.raises(vol.Invalid):
+        voice_selector("en-us-advisor")
+
+    settings = form["data_schema"](
+        {CONF_VOICE: "en-gb-storyteller", CONF_SPEECH_LANGUAGE: "en"}
+    )
+    form = await flow.async_step_provider(settings)
+    voice_selector = _validator(form["data_schema"], CONF_VOICE)
+    assert {option["value"] for option in voice_selector.config["options"]} == {
+        "en-gb-storyteller",
+        "en-us-advisor",
+    }
+    fetch_voices.assert_awaited_once_with(flow.hass, "key")
+
+    no_match = await flow.async_step_provider(
+        form["data_schema"]({CONF_SPEECH_LANGUAGE: "en-AU"})
+    )
+    assert no_match["errors"] == {"base": "gemini_no_voices"}
+    assert CONF_VOICE not in {field.schema for field in no_match["data_schema"].schema}
+
+    default_language = _validator(
+        no_match["data_schema"], CONF_SPEECH_LANGUAGE
+    ).config["options"][0]
+    assert default_language["label"] == "Use Gemini's default"
+    form = await flow.async_step_provider(
+        no_match["data_schema"]({CONF_SPEECH_LANGUAGE: default_language["value"]})
+    )
+    settings = form["data_schema"]({CONF_VOICE: "fr-fr-narrator"})
+    result = await flow.async_step_provider(settings)
+    assert result["data"][CONF_VOICE] == "fr-fr-narrator"
+    assert result["data"][CONF_SPEECH_LANGUAGE] == ""
+
+
+@pytest.mark.asyncio
+async def test_options_can_reset_a_saved_speech_locale(monkeypatch) -> None:
+    entry = SimpleNamespace(
+        data={
+            CONF_API_KEY: "key",
+            CONF_MODEL: "gemini-3.8-live",
+            CONF_SPEECH_LANGUAGE: "fr-CA",
+        },
+        options={},
+    )
+    monkeypatch.setattr(GeminiLiveOptionsFlowHandler, "config_entry", entry)
+    monkeypatch.setattr("gemini_live.config_flow.llm.async_get_apis", lambda _hass: [])
+    flow = GeminiLiveOptionsFlowHandler()
+    flow.hass = SimpleNamespace()
+    flow.flow_id = "test"
+    flow.handler = "test-entry"
+    form = await flow.async_step_init()
+    schema = form["data_schema"]
+    assert schema({})[CONF_SPEECH_LANGUAGE] == "fr-CA"
+
+    default_language = _validator(schema, CONF_SPEECH_LANGUAGE).config["options"][0]
+    result = await flow.async_step_init(
+        schema({CONF_SPEECH_LANGUAGE: default_language["value"]})
+    )
+    assert {**entry.data, **result["data"]}[CONF_SPEECH_LANGUAGE] == ""
 
 
 def test_unsupported_model_settings_are_removed() -> None:

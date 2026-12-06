@@ -54,6 +54,8 @@ from .const import (
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
     CONF_VOICE,
+    CONF_SPEECH_LANGUAGE,
+    CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SUPPORT_BARGE_IN,
@@ -392,6 +394,38 @@ def _format_tool_for_live(
     return LiveTool(tool.name, description, parameters)
 
 
+async def _async_load_selected_llm_apis(
+    hass: HomeAssistant, api_ids: str | list[str], llm_context: llm.LLMContext
+) -> llm.APIInstance:
+    """Keep available selected APIs when Home Assistant's merged lookup fails."""
+    try:
+        return await llm.async_get_api(
+            hass=hass, api_id=api_ids, llm_context=llm_context
+        )
+    except Exception:
+        if isinstance(api_ids, str) or len(api_ids) < 2:
+            raise
+
+        available: dict[str, llm.APIInstance] = {}
+        for api_id in api_ids:
+            try:
+                available[api_id] = await llm.async_get_api(
+                    hass=hass, api_id=api_id, llm_context=llm_context
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not load Home Assistant LLM API %s: %s", api_id, exc
+                )
+
+        if not available:
+            raise
+        if len(available) == 1:
+            return next(iter(available.values()))
+        return await llm.async_get_api(
+            hass=hass, api_id=list(available), llm_context=llm_context
+        )
+
+
 def _format_tools_for_live(
     tools: list[llm.Tool],
     custom_serializer: Callable[[Any], Any] | None = None,
@@ -672,10 +706,10 @@ class LiveModelSTT(SpeechToTextEntity):
 
         if api_ids:
             try:
-                llm_api = await llm.async_get_api(
-                    hass=self.hass,
-                    api_id=api_ids,
-                    llm_context=llm.LLMContext(
+                llm_api = await _async_load_selected_llm_apis(
+                    self.hass,
+                    api_ids,
+                    llm.LLMContext(
                         platform=self.integration_domain,
                         context=(
                             pipeline_context
@@ -707,8 +741,9 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning(
-                    "Could not load selected Home Assistant LLM APIs: %s. "
+                    "Could not load selected Home Assistant LLM APIs %s: %s. "
                     "Tools will be unavailable.",
+                    api_ids,
                     exc,
                 )
         else:
@@ -755,6 +790,8 @@ class LiveModelSTT(SpeechToTextEntity):
         live_config = LiveConfig(
             model=model,
             voice=voice,
+            speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
+            use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=system_instruction,
             tools=live_tools,
             transcribe_output=transcribe_output,

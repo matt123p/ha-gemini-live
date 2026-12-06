@@ -29,6 +29,8 @@ class LiveConfig:
     affective_dialog: bool = False
     search_grounding: bool = False
     thinking_level: str | None = None
+    speech_language: str = ""
+    use_extended_voices: bool = False
 
 
 @dataclass(slots=True)

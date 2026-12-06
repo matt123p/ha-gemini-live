@@ -30,6 +30,8 @@ from .const import (
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
     CONF_VOICE,
+    CONF_SPEECH_LANGUAGE,
+    CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_THINKING_LEVEL,
@@ -64,6 +66,7 @@ from .stt import (
     _add_end_conversation_tool,
     follow_up_only_after_question,
     _add_search_tool_instruction,
+    _async_load_selected_llm_apis,
     _clear_api_issues,
     _format_tools_for_live,
     _is_connection_closed_ok,
@@ -219,10 +222,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             return None, live_tools, system_instruction
 
         try:
-            llm_api = await llm.async_get_api(
-                hass=self.hass,
-                api_id=api_ids,
-                llm_context=llm_context,
+            llm_api = await _async_load_selected_llm_apis(
+                self.hass, api_ids, llm_context
             )
             api_prompt = llm_api.api_prompt
             if custom_instruction:
@@ -260,8 +261,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             return llm_api, live_tools, system_instruction
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
-                "Could not load selected Home Assistant LLM APIs for text "
+                "Could not load selected Home Assistant LLM APIs %s for text "
                 "path: %s. Tools will be unavailable.",
+                api_ids,
                 exc,
             )
             live_tools = _add_end_conversation_tool(
@@ -314,6 +316,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         live_config = LiveConfig(
             model=model,
             voice=voice,
+            speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
+            use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=system_instruction,
             tools=live_tools,
             transcribe_output=True,

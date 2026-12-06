@@ -73,14 +73,20 @@ and assistants for different providers.
 
 1. Follow Home Assistant's [Gemini API-key instructions](https://www.home-assistant.io/integrations/google_generative_ai_conversation/#generate-an-api-key).
 2. Add **Gemini Live**, choose **Google Gemini**, and enter the key.
-3. Select a Live model and voice. **Gemini 3.8 Live** suits immediate voice
-   replies and smart-home commands; **Gemini 3.8 Live Extended Thinking** suits
-   more complex requests. Submit again if the form refreshes to show
-   model-specific options.
+3. Select a Live model and voice. **Gemini 4 Live** uses Google's fast default
+   mode for voice replies and smart-home commands. Submit again if the form
+   refreshes to show model-specific options.
 4. Keep **Assist** selected under **LLM APIs** to enable Home Assistant control,
    and submit the form.
 5. Select the matching **Gemini Live** conversation, STT, and TTS entities in
    your Assist pipeline.
+
+On Gemini 4 Live and both Gemini 3.8 Live models, choose a locale such as
+`en-GB` from the **Speech language / region** dropdown for spoken replies.
+Choose **Use Gemini's default** to clear a saved locale. On Gemini 4 Live,
+enable **Use the extended voice library** and submit the form to load Google's
+preset voices. After changing the locale, submit to refresh the voice picker,
+then choose a voice and save.
 
 Your account and region need access to the selected Live model. See Google's
 [available regions](https://ai.google.dev/gemini-api/docs/available-regions),

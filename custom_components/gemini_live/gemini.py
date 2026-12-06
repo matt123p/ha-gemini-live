@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from typing import Any
 
 from .const import (
     DEFAULT_THINKING_LEVEL,
+    DEFAULT_VOICE,
     EXTENDED_THINKING_MODEL,
+    GEMINI_4_LIVE_MODEL,
+    SPEECH_LANGUAGE_MODELS,
     supports_affective_dialog,
 )
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
@@ -31,7 +36,7 @@ _SUPPORTED_SCHEMA_KEYS = {
 # (NON_BLOCKING). The integration executes tools synchronously inside its
 # receive loop, so its tool declarations must opt back into BLOCKING
 # behaviour on these models.
-_ASYNC_FUNCTION_CALLING_MODEL_PREFIXES = ("gemini-3.8",)
+_ASYNC_FUNCTION_CALLING_MODEL_PREFIXES = ("gemini-3.8", GEMINI_4_LIVE_MODEL)
 
 
 def _uses_async_function_calling(model: str | None) -> bool:
@@ -58,6 +63,53 @@ async def async_create_gemini_client(
         lambda: genai.Client(api_key=api_key, http_options=http_options)
     )
     return GeminiLiveClient(client)
+
+
+@dataclass(frozen=True)
+class GeminiVoice:
+    """A voice and its primary locale in Google's prebuilt catalog."""
+
+    id: str
+    name: str
+    language: str
+
+    def supports_language(self, language: str) -> bool:
+        """Match a regional tag exactly or a bare language across regions."""
+        locale = self.language.casefold()
+        language = language.casefold()
+        return not language or locale == language or (
+            "-" not in language and locale.startswith(f"{language}-")
+        )
+
+
+async def async_list_gemini_voices(hass: Any, api_key: str) -> list[GeminiVoice]:
+    """Fetch all pages of prebuilt voices with the configured Gemini key."""
+    from google import genai  # noqa: PLC0415
+
+    client = await hass.async_add_executor_job(
+        lambda: genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+    )
+    voices: dict[str, GeminiVoice] = {}
+    page_token = None
+    try:
+        async with client.aio as api, asyncio.timeout(15):
+            while True:
+                page = await api.voices.list(
+                    type_=["prebuilt"], page_size=1000, page_token=page_token
+                )
+                for voice in page.voices or []:
+                    if voice.id:
+                        voices[voice.id] = GeminiVoice(
+                            voice.id,
+                            voice.display_name or voice.id,
+                            voice.language_code or "",
+                        )
+                page_token = page.next_page_token
+                if not page_token:
+                    break
+    finally:
+        await hass.async_add_executor_job(client.close)
+    return sorted(voices.values(), key=lambda voice: (voice.name.casefold(), voice.id))
 
 
 class GeminiLiveClient:
@@ -248,13 +300,20 @@ class GeminiLiveSession:
 
 
 def _gemini_config(config: LiveConfig) -> dict[str, Any]:
+    voice_config: dict[str, Any]
+    if config.use_extended_voices and config.model == GEMINI_4_LIVE_MODEL:
+        voice_config = {"voice": config.voice}
+    else:
+        voice = DEFAULT_VOICE if config.use_extended_voices else config.voice
+        voice_config = {"prebuilt_voice_config": {"voice_name": voice}}
+
+    speech_config: dict[str, Any] = {"voice_config": voice_config}
+    if config.speech_language and config.model in SPEECH_LANGUAGE_MODELS:
+        speech_config["language_code"] = config.speech_language
+
     result: dict[str, Any] = {
         "response_modalities": ["AUDIO"],
-        "speech_config": {
-            "voice_config": {
-                "prebuilt_voice_config": {"voice_name": config.voice}
-            }
-        },
+        "speech_config": speech_config,
         "system_instruction": {"parts": [{"text": config.system_instruction}]},
         "input_audio_transcription": {},
         "realtime_input_config": {

@@ -16,6 +16,8 @@
           "api_key": "API key",
           "model": "Live model",
           "voice": "Voice",
+          "speech_language": "Speech language / region",
+          "use_extended_voices": "Use the extended voice library",
           "system_instruction": "System instruction",
           "detailed_logging": "Enable detailed logging",
           "transcribe_gemini": "Transcribe Gemini",
@@ -33,6 +35,8 @@
           "transcribe_elevenlabs": "Transcribe ElevenLabs"
         },
         "data_description": {
+          "speech_language": "Choose a locale for spoken replies or select Use Gemini's default to clear it.",
+          "use_extended_voices": "Load Google's extended preset voices for Gemini 4 Live. Submit to refresh the voice list for the speech language or region above.",
           "api_key": "Audio, text, Home Assistant tool schemas, and tool results are sent to the selected provider.",
           "model": "Realtime audio model used for voice and typed conversations. After a model change, the form may refresh once to show only settings supported by that model. For ElevenLabs Agents, this is the LLM the agent uses; any model ID from the ElevenLabs Agents documentation can be entered.",
           "voice": "Built-in voice used for spoken replies. For ElevenLabs Agents, your account's voices are listed after the API key has been checked.",
@@ -60,6 +64,8 @@
           "api_key": "API key",
           "model": "Live model",
           "voice": "Voice",
+          "speech_language": "Speech language / region",
+          "use_extended_voices": "Use the extended voice library",
           "system_instruction": "System instruction",
           "detailed_logging": "Enable detailed logging",
           "transcribe_gemini": "Transcribe Gemini",
@@ -77,6 +83,8 @@
           "transcribe_elevenlabs": "Transcribe ElevenLabs"
         },
         "data_description": {
+          "speech_language": "Choose a locale for spoken replies or select Use Gemini's default to clear it.",
+          "use_extended_voices": "Load Google's extended preset voices for Gemini 4 Live. Submit to refresh the voice list for the speech language or region above.",
           "model": "After a model change, the form may refresh once to show only settings supported by that model. For ElevenLabs Agents, this is the LLM the agent uses; any model ID from the ElevenLabs Agents documentation can be entered.",
           "search_grounding": "Allow Gemini to use Google's built-in Search tool for current and verifiable web information. Search queries may incur additional Gemini API charges.",
           "enable_sound_responses": "Allow the model to play short beep cues instead of speaking for simple acknowledgements and action results. Disabled by default.",
@@ -95,6 +103,10 @@
       "reconfigure_successful": "The live model was reconfigured successfully."
     },
     "error": {
+      "invalid_speech_language": "Choose a language or region from the dropdown.",
+      "gemini_voice_catalog_unavailable": "Could not load the Gemini voice library. Check the API key, retry, or turn off the extended voice library.",
+      "gemini_no_voices": "No extended voices match this speech language. Try another language, clear the field, or turn off the extended voice library.",
+      "gemini_invalid_voice": "Choose a voice from the current list.",
       "invalid_auth": "The API key was not accepted.",
       "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details."
     }
@@ -108,6 +120,8 @@
           "api_key": "API key",
           "model": "Live model",
           "voice": "Voice",
+          "speech_language": "Speech language / region",
+          "use_extended_voices": "Use the extended voice library",
           "system_instruction": "System instruction",
           "detailed_logging": "Enable detailed logging",
           "transcribe_gemini": "Transcribe Gemini",
@@ -125,6 +139,8 @@
           "transcribe_elevenlabs": "Transcribe ElevenLabs"
         },
         "data_description": {
+          "speech_language": "Choose a locale for spoken replies or select Use Gemini's default to clear it.",
+          "use_extended_voices": "Load Google's extended preset voices for Gemini 4 Live. Submit to refresh the voice list for the speech language or region above.",
           "model": "After a model change, the form may refresh once to show only settings supported by that model. For ElevenLabs Agents, this is the LLM the agent uses; any model ID from the ElevenLabs Agents documentation can be entered.",
           "search_grounding": "Allow Gemini to use Google's built-in Search tool for current and verifiable web information. Search queries may incur additional Gemini API charges.",
           "enable_sound_responses": "Allow the model to play short beep cues instead of speaking for simple acknowledgements and action results. Disabled by default.",
@@ -140,6 +156,10 @@
       }
     },
     "error": {
+      "invalid_speech_language": "Choose a language or region from the dropdown.",
+      "gemini_voice_catalog_unavailable": "Could not load the Gemini voice library. Check the API key, retry, or turn off the extended voice library.",
+      "gemini_no_voices": "No extended voices match this speech language. Try another language, clear the field, or turn off the extended voice library.",
+      "gemini_invalid_voice": "Choose a voice from the current list.",
       "invalid_auth": "The API key was not accepted.",
       "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details."
     }
