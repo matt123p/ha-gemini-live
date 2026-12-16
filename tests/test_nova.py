@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -38,37 +39,22 @@ def _event(kind, **data):
     return json.dumps({"event": {kind: data}}).encode()
 
 
-async def test_nova_client_uses_the_aws_sdk_event_types(monkeypatch):
-    sdk = pytest.importorskip("aws_sdk_bedrock_runtime")
-    from aws_sdk_bedrock_runtime.models import (
-        BidirectionalOutputPayloadPart,
-        InvokeModelWithBidirectionalStreamInputChunk,
-        InvokeModelWithBidirectionalStreamOutputChunk,
-    )
-
+async def test_nova_client_configures_and_closes_stream(monkeypatch):
     async def output():
-        yield InvokeModelWithBidirectionalStreamOutputChunk(
-            value=BidirectionalOutputPayloadPart(bytes_=_event("completionEnd"))
+        yield _event("completionEnd")
+
+    stream = SimpleNamespace(send=AsyncMock(), receive=output)
+
+    @asynccontextmanager
+    async def connect(model, region, key, secret, token):
+        assert (model, region, key, secret, token) == (
+            NOVA_DEFAULT_MODEL, "eu-north-1", "test-id", "secret", "token"
         )
+        yield stream
 
-    class Stream:
-        input_stream = SimpleNamespace(send=AsyncMock(), close=AsyncMock())
-        closed = False
-
-        async def close(self):
-            self.closed = True
-
-        async def await_output(self):
-            return None, output()
-
-    stream = Stream()
-    invoke = AsyncMock(return_value=stream)
-    monkeypatch.setattr(
-        sdk.AsyncBedrockRuntimeClient, "invoke_model_with_bidirectional_stream", invoke
-    )
-    hass = SimpleNamespace(async_add_executor_job=asyncio.to_thread)
+    monkeypatch.setattr("gemini_live.nova.open_stream", connect)
     client = NovaBedrockClient(
-        hass,
+        SimpleNamespace(),
         {
             CONF_AWS_ACCESS_KEY_ID: "test-id",
             CONF_AWS_SECRET_ACCESS_KEY: "secret",
@@ -79,11 +65,10 @@ async def test_nova_client_uses_the_aws_sdk_event_types(monkeypatch):
     config = LiveConfig(NOVA_DEFAULT_MODEL, "amy", "Assist")
     async with client.connect(config) as session:
         assert await anext(session.receive()) == LiveEvent(turn_complete=True)
-    invoke.assert_awaited_once_with(model_id=NOVA_DEFAULT_MODEL)
-    first_event = stream.input_stream.send.await_args_list[0].args[0]
-    assert isinstance(first_event, InvokeModelWithBidirectionalStreamInputChunk)
-    assert "sessionStart" in json.loads(first_event.value.bytes_)["event"]
-    assert stream.closed
+    sent = [call.args[0] for call in stream.send.await_args_list]
+    assert "sessionStart" in json.loads(sent[0])["event"]
+    assert "sessionEnd" in json.loads(sent[-2])["event"]
+    assert sent[-1] is None
 
 
 async def test_nova_setup_saves_bedrock_credentials_and_assist_selection(monkeypatch):

@@ -57,7 +57,8 @@ the matching Live connection is closed.
 
 The shared pipeline talks to a provider-neutral live session contract. Google
 Gemini SDK details live in `gemini.py`, OpenAI WebSocket details in `openai.py`,
-QwenCloud WebSocket details in `qwen.py`, Amazon Bedrock streaming in `nova.py`,
+QwenCloud WebSocket details in `qwen.py`, Nova Sonic events in `nova.py`,
+signed HTTP/2 streaming in `nova_stream.py`,
 and ElevenLabs Agents details in `elevenlabs.py`. Provider protocol details stay outside
 the shared STT, conversation, or session-manager code.
 
@@ -153,13 +154,25 @@ microphone audio, typed messages, tool schemas, and tool results are sent to Qwe
 
 ### Amazon Nova Sonic setup
 
+Gemini Live connects directly to Amazon Bedrock Runtime over HTTP/2. It does
+not install the AWS SDK or change the AWS CRT package used by LG ThinQ.
+Existing Nova entries keep their settings.
+
+AWS Free Tier and promotional credits use the same setup. Check that your
+account can invoke the selected model and that your credits cover its usage.
+AWS controls eligibility and billing. There is no free-only switch in Gemini Live.
+See [AWS account plans](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html).
+
 1. In Amazon Bedrock, choose a region where your account can access **Nova 2 Sonic**
    or **Nova 2.5 Sonic**. Use an AWS IAM identity allowed to call
    `bedrock:InvokeModel` on the selected model.
    [Bedrock IAM permissions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_bedrock.html)
 2. Add **Gemini Live**, choose **Amazon Nova (Bedrock)**, and enter the AWS
    access key ID and secret access key. Supply the session token if the credentials
-   are temporary and update them when they expire.
+   are temporary and update them when they expire. The
+   [bidirectional streaming API](https://docs.aws.amazon.com/bedrock/latest/userguide/models-api-compatibility.html)
+   requires AWS credentials. A standalone Bedrock API key or nova.amazon.com
+   developer key cannot authenticate a Sonic stream.
 3. Select the model, AWS region, and voice. Select **Assist** under **LLM APIs**
    for smart-home control.
 4. Select the matching **Amazon Nova Sonic** conversation, STT, and TTS entities

@@ -22,6 +22,7 @@ from .const import (
     CONF_AWS_SESSION_TOKEN,
 )
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
+from .nova_stream import NovaBedrockError, open_stream
 
 _LOGGER = logging.getLogger(__name__)
 _SETUP_TIMEOUT = 15
@@ -41,38 +42,10 @@ _AUDIO_CONFIGURATION = {
 }
 
 
-class NovaBedrockError(Exception):
-    """An Amazon Nova transport or protocol error."""
-
-
-def _load_sdk() -> tuple[Any, ...]:
-    """Import the streaming SDK on demand in Home Assistant's executor."""
-    from aws_sdk_bedrock_runtime import (
-        AsyncBedrockRuntimeClient,
-        AsyncBedrockRuntimeConfig,
-    )
-    from aws_sdk_bedrock_runtime.models import (
-        BidirectionalInputPayloadPart,
-        InvokeModelWithBidirectionalStreamInputChunk,
-        InvokeModelWithBidirectionalStreamOutputChunk,
-    )
-    from smithy_http.aio.crt import AWSCRTHTTPClient
-
-    return (
-        AsyncBedrockRuntimeClient,
-        AsyncBedrockRuntimeConfig,
-        AWSCRTHTTPClient,
-        BidirectionalInputPayloadPart,
-        InvokeModelWithBidirectionalStreamInputChunk,
-        InvokeModelWithBidirectionalStreamOutputChunk,
-    )
-
-
 class NovaBedrockClient:
     """Create AWS-authenticated sessions for Amazon Nova Sonic."""
 
-    def __init__(self, hass: HomeAssistant, settings: Mapping[str, Any]) -> None:
-        self._hass = hass
+    def __init__(self, _hass: HomeAssistant, settings: Mapping[str, Any]) -> None:
         self._region = settings[CONF_AWS_REGION]
         self._access_key = settings[CONF_AWS_ACCESS_KEY_ID]
         self._secret_key = settings[CONF_AWS_SECRET_ACCESS_KEY]
@@ -80,51 +53,11 @@ class NovaBedrockClient:
 
     @asynccontextmanager
     async def connect(self, config: LiveConfig) -> AsyncIterator[NovaBedrockSession]:
-        """Open and close a model stream using the official AWS event transport."""
-        (
-            client_type,
-            config_type,
-            transport_type,
-            payload_type,
-            input_chunk_type,
-            output_chunk_type,
-        ) = await self._hass.async_add_executor_job(_load_sdk)
-        async with asyncio.timeout(_SETUP_TIMEOUT):
-            aws_config = await config_type.resolve(
-                region=self._region,
-                transport=transport_type(),
-                aws_access_key_id=self._access_key,
-                aws_secret_access_key=self._secret_key,
-                aws_session_token=self._session_token,
-            )
-
-        async with client_type(config=aws_config) as client:
-            async with asyncio.timeout(_SETUP_TIMEOUT):
-                stream = await client.invoke_model_with_bidirectional_stream(
-                    model_id=config.model
-                )
-            output_ready: asyncio.Task | None = None
-
-            async def send(payload: bytes) -> None:
-                await stream.input_stream.send(
-                    input_chunk_type(value=payload_type(bytes_=payload))
-                )
-
-            async def read() -> AsyncIterator[bytes]:
-                nonlocal output_ready
-                output_ready = asyncio.create_task(stream.await_output())
-                _, output = await asyncio.shield(output_ready)
-                if output is None:
-                    raise NovaBedrockError("Bedrock did not open an output stream")
-                async for event in output:
-                    if not isinstance(event, output_chunk_type):
-                        raise NovaBedrockError(
-                            f"Unexpected Bedrock stream event: {type(event).__name__}"
-                        )
-                    if event.value.bytes_:
-                        yield event.value.bytes_
-
-            session = NovaBedrockSession(send, read(), config)
+        """Connect directly to the Bedrock Runtime streaming endpoint."""
+        async with open_stream(
+            config.model, self._region, self._access_key, self._secret_key, self._session_token
+        ) as stream:
+            session = NovaBedrockSession(stream.send, stream.receive(), config)
             try:
                 async with asyncio.timeout(_SETUP_TIMEOUT):
                     await session.async_configure()
@@ -133,18 +66,7 @@ class NovaBedrockClient:
                 with suppress(Exception):
                     async with asyncio.timeout(_CLOSE_TIMEOUT):
                         await session.async_close()
-                try:
-                    async with asyncio.timeout(_CLOSE_TIMEOUT):
-                        await stream.input_stream.close()
-                        await stream.close()
-                except Exception:
-                    _LOGGER.debug(
-                        "Could not close the Bedrock event stream", exc_info=True
-                    )
-                finally:
-                    if output_ready is not None:
-                        output_ready.cancel()
-                        await asyncio.gather(output_ready, return_exceptions=True)
+                        await stream.send(None)
 
 
 class NovaBedrockSession:

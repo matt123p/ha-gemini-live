@@ -2,6 +2,14 @@
 
 All notable changes to Gemini Live for Home Assistant are documented here.
 
+## Unreleased
+
+- Replaced the AWS Bedrock SDK with a direct HTTP/2 client for Nova Sonic.
+  Installing Gemini Live no longer downgrades the AWS CRT dependency used by
+  LG ThinQ. Existing Nova credentials and model selections still work with
+  the same Bedrock endpoint.
+  [Issue #25](https://github.com/matt123p/ha-gemini-live/issues/25)
+
 ## 1.0.14
 
 - Added **Amazon Nova (Bedrock)** as an Assist provider. Nova 2.5 Sonic is the
