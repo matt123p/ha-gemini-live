@@ -18,6 +18,8 @@ from homeassistant.helpers.intent import IntentResponse
 from .gemini import GeminiLiveClient, async_create_gemini_client
 from .live import LiveConfig, LiveTool, LiveToolResponse
 from .const import (
+    CONF_BASE_URL,
+    CONF_BEARER_TOKEN,
     CONF_API_KEY,
     CONF_AWS_SECRET_ACCESS_KEY,
     CONF_AFFECTIVE_DIALOG,
@@ -311,7 +313,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         api_key = config.get(self.credential_config_key)
         model = config.get(CONF_MODEL)
         voice = config.get(CONF_VOICE)
-        if not api_key:
+        if not api_key and not config.get(CONF_BASE_URL):
+            # A local realtime server needs no API key, only a base URL.
             _LOGGER.error("Credentials not configured for %s", self.integration_name)
             return None
 
@@ -684,8 +687,18 @@ class GPTRealtimeConversationAgent(LiveModelConversationAgent):
     error_response = "Sorry, I could not get a response from GPT Realtime."
 
     async def _async_create_client(self, api_key: str) -> OpenAIRealtimeClient:
-        """Create an OpenAI Realtime WebSocket client."""
-        return OpenAIRealtimeClient(async_get_clientsession(self.hass), api_key)
+        """Create an OpenAI Realtime WebSocket client.
+
+        A configured base URL repoints the client at a local server that speaks
+        the same protocol, optionally with its own bearer token.
+        """
+        config = {**self.entry.data, **self.entry.options}
+        return OpenAIRealtimeClient(
+            async_get_clientsession(self.hass),
+            api_key,
+            base_url=config.get(CONF_BASE_URL) or None,
+            bearer_token=config.get(CONF_BEARER_TOKEN) or None,
+        )
 
 
 class QwenRealtimeConversationAgent(LiveModelConversationAgent):

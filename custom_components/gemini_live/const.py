@@ -4,6 +4,10 @@ DOMAIN = "gemini_live"
 
 CONF_API_KEY = "api_key"
 CONF_PROVIDER = "provider"
+# Optional overrides that let the OpenAI Realtime provider target a local
+# server that speaks the same protocol, such as an MLX or llama.cpp bridge.
+CONF_BASE_URL = "base_url"
+CONF_BEARER_TOKEN = "bearer_token"
 CONF_MODEL = "model"
 CONF_VOICE = "voice"
 CONF_SPEECH_LANGUAGE = "speech_language"

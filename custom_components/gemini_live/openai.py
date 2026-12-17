@@ -58,12 +58,28 @@ def _openai_parameters(schema: dict[str, Any]) -> dict[str, Any]:
 class OpenAIRealtimeClient:
     """Create normalized sessions backed by an OpenAI Realtime WebSocket."""
 
-    def __init__(self, session: ClientSession, api_key: str) -> None:
+    def __init__(
+        self,
+        session: ClientSession,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+        bearer_token: str | None = None,
+    ) -> None:
+        """Create the adapter.
+
+        ``base_url`` repoints the WebSocket at a server that implements the
+        same realtime protocol, such as a local MLX or llama.cpp bridge.
+        ``bearer_token`` replaces the API key in the Authorization header, and
+        an empty token sends no Authorization header at all so unauthenticated
+        local servers work.
+        """
         self._session = session
-        self._api_key = api_key
+        self._api_key = bearer_token or api_key or ""
+        self._url = (base_url or _REALTIME_URL).rstrip("/")
 
     def connect(self, config: LiveConfig) -> _OpenAIConnect:
-        return _OpenAIConnect(self._session, self._api_key, config)
+        return _OpenAIConnect(self._session, self._api_key, config, self._url)
 
 
 class _OpenAIConnect:
@@ -72,17 +88,23 @@ class _OpenAIConnect:
         http_session: ClientSession,
         api_key: str,
         config: LiveConfig,
+        url: str = _REALTIME_URL,
     ) -> None:
         self._http_session = http_session
         self._api_key = api_key
         self._config = config
+        self._url = url
         self._session: OpenAIRealtimeSession | None = None
 
     async def __aenter__(self) -> OpenAIRealtimeSession:
         websocket = await self._http_session.ws_connect(
-            _REALTIME_URL,
-            params={"model": self._config.model},
-            headers={"Authorization": f"Bearer {self._api_key}"},
+            self._url,
+            params={"model": self._config.model} if self._config.model else None,
+            headers=(
+                {"Authorization": f"Bearer {self._api_key}"}
+                if self._api_key
+                else None
+            ),
             heartbeat=20,
         )
         self._session = OpenAIRealtimeSession(

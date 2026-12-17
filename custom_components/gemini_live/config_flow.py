@@ -19,6 +19,8 @@ from .const import (
     AVAILABLE_VOICES_INFO,
     CONF_AFFECTIVE_DIALOG,
     CONF_API_KEY,
+    CONF_BASE_URL,
+    CONF_BEARER_TOKEN,
     CONF_AWS_ACCESS_KEY_ID,
     CONF_AWS_REGION,
     CONF_AWS_SECRET_ACCESS_KEY,
@@ -344,6 +346,31 @@ def _provider_schema(
         fields[
             vol.Required(CONF_AWS_REGION, default=current.get(CONF_AWS_REGION, NOVA_REGIONS[0]))
         ] = _model_selector(NOVA_REGIONS)
+    elif is_openai:
+        # OpenAI Realtime can be repointed at a local server that speaks the
+        # same protocol. Such a server usually needs no API key, so the key is
+        # optional and a base URL plus optional bearer token are offered.
+        fields[
+            vol.Optional(CONF_API_KEY, default=current.get(CONF_API_KEY, ""))
+        ] = selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        )
+        fields[
+            vol.Optional(
+                CONF_BASE_URL,
+                default="",
+                description={"suggested_value": current.get(CONF_BASE_URL, "")},
+            )
+        ] = selector.TextSelector()
+        fields[
+            vol.Optional(
+                CONF_BEARER_TOKEN,
+                default="",
+                description={"suggested_value": current.get(CONF_BEARER_TOKEN, "")},
+            )
+        ] = selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        )
     else:
         api_key_field = (
             vol.Required(CONF_API_KEY, default=current[CONF_API_KEY])
@@ -353,7 +380,9 @@ def _provider_schema(
         fields[api_key_field] = str
     fields[
         vol.Required(CONF_MODEL, default=current.get(CONF_MODEL, default_model))
-    ] = _model_selector(models, custom_value=is_elevenlabs)
+    ] = _model_selector(
+        models, custom_value=is_elevenlabs or is_openai
+    )
     model = current.get(CONF_MODEL, default_model)
     if is_gemini and model in SPEECH_LANGUAGE_MODELS:
         language = current.get(CONF_SPEECH_LANGUAGE, "")
