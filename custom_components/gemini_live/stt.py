@@ -107,6 +107,7 @@ from .runtime import (
     PipelineTurn,
     TextStream,
     active_pipeline_context,
+    is_esphome_satellite,
 )
 from .utils import (
     PCM24kTo16kStreamResampler,
@@ -114,6 +115,48 @@ from .utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# with the provider owning VAD, a TV talking in the
+# background could keep a turn open until the response timeout. After this many
+# seconds of microphone audio the stream is ended so the model answers.
+MAX_PROVIDER_VAD_CAPTURE_SECONDS = 25.0
+# silence appended to an answer for phones /
+# Android Auto (not ESPHome satellites). The app releases the player and the
+# audio focus as soon as the stream ends, and wireless Android Auto plays the
+# audio later than the phone itself, so 2.5 s (was 1.2 s) gives more margin.
+PHONE_TAIL_SILENCE_SECONDS = 2.5
+# with transcripts off, Gemini's own transcript of its answer is still asked for,
+# only to see whether the answer asks the user something (follow-up listening). It is not streamed to Home
+# Assistant, so speech does not wait for text. Gemini calls keep_listening for only about half of its questions.
+FOLLOW_UP_GRACE_SECONDS = 1.0
+FOLLOW_UP_QUESTION_TAIL_CHARS = 100
+_FOLLOW_UP_SENTENCE_END = (".", "!", "?", "\u2026", '"', "\u201d", "\u00bb", ")", "\uff1f")
+
+
+def _answer_ends_sentence(text: str) -> bool:
+    """Return True when an answer transcript already ends a sentence."""
+    return text.rstrip().endswith(_FOLLOW_UP_SENTENCE_END)
+
+
+def _answer_asks_question(text: str) -> bool:
+    """Return True when the end of an answer asks the user something."""
+    tail = text.strip()[-FOLLOW_UP_QUESTION_TAIL_CHARS:]
+    return "?" in tail or "\uff1f" in tail
+# The 9 s "nobody spoke" limit must not end a turn while the user is still
+# talking: Gemini sends no input transcript before the end of the utterance,
+# so a longer question got no answer. Speech is detected from the microphone
+# level instead (about 0.3 s above this 16-bit RMS level).
+SPEECH_RMS_THRESHOLD = 300
+SPEECH_CHUNKS_NEEDED = 3
+
+
+def _is_loud(pcm: bytes) -> bool:
+    """Return True if a 16-bit little-endian PCM chunk is above the speech level."""
+    count = len(pcm) // 2
+    if not count:
+        return False
+    samples = struct.unpack(f"<{count}h", pcm[: count * 2])
+    return sum(s * s for s in samples) / count >= SPEECH_RMS_THRESHOLD**2
 
 # Target optimal chunk payload size (100ms of 16kHz 16-bit mono PCM = 3200 bytes)
 OPTIMAL_STREAM_CHUNK_SIZE = 3200
@@ -590,6 +633,7 @@ class LiveModelSTT(SpeechToTextEntity):
     default_system_instruction = DEFAULT_SYSTEM_INSTRUCTION
     supported_language_codes = SUPPORTED_LANGUAGES
     supports_search_grounding = False
+    uses_provider_vad = False
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
@@ -631,16 +675,19 @@ class LiveModelSTT(SpeechToTextEntity):
             and supports_tts_interruption()
         )
 
+    def _effective_provider_vad(self) -> bool:
+        """Return whether the live provider owns end-of-speech VAD."""
+        return self.uses_provider_vad or self._effective_support_barge_in()
+
     @property
     def audio_processing(self) -> SpeechAudioProcessing:
-        """Let the live provider own turn detection while barge-in is enabled.
+        """Let the live provider own turn detection when enabled or in barge-in.
 
-        Home Assistant's end-of-command VAD would stop feeding the microphone
-        stream after the initial user command, which prevents barge-in. With
-        barge-in enabled the provider's own VAD decides when the user stops
-        and starts speaking, so the stream must stay open.
+        Home Assistant's external VAD stops feeding audio after a short
+        energy silence (~0.7 s). Deferring VAD to Gemini lets its semantic
+        end-of-turn detector tolerate natural mid-sentence pauses cleanly.
         """
-        if not self._effective_support_barge_in():
+        if not self._effective_provider_vad():
             return DEFAULT_AUDIO_PROCESSING
 
         return SpeechAudioProcessing(
@@ -668,6 +715,7 @@ class LiveModelSTT(SpeechToTextEntity):
         """Process audio using the configured live-model client."""
         turn_id = uuid4().hex[:8]
         started_at = time.monotonic()
+        esphome_client = is_esphome_satellite(self.hass, device_id)
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         session_manager = entry_data[self.session_manager_key]
         if await session_manager.async_prepare_for_new_turn(conversation_id):
@@ -711,6 +759,7 @@ class LiveModelSTT(SpeechToTextEntity):
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
         only_after_question = follow_up_only_after_question(config)
+        follow_up_transcript = only_after_question and not transcribe_output and not support_barge_in
         api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
 
         if api_ids:
@@ -803,7 +852,7 @@ class LiveModelSTT(SpeechToTextEntity):
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=system_instruction,
             tools=live_tools,
-            transcribe_output=transcribe_output,
+            transcribe_output=transcribe_output or follow_up_transcript,
             support_barge_in=support_barge_in,
             affective_dialog=bool(
                 {**self.entry.data, **self.entry.options}.get(
@@ -846,24 +895,32 @@ class LiveModelSTT(SpeechToTextEntity):
         )
 
         text_response_parts: list[str] = []
+        follow_up_parts: list[str] = []
         input_transcript_parts: list[str] = []
         audio_response_chunk_count = 0
         audio_response_bytes = 0
         audio_sent = False
+        local_speech_seen = False
         sound_selected = False
         connection_closed = False
         last_response_activity = time.monotonic()
         gemini_replied = asyncio.Event()
         first_audio = asyncio.Event()
         input_transcript_received = asyncio.Event()
+        provider_vad = self.uses_provider_vad or support_barge_in
         stream_chunk_size = (
             BARGE_IN_STREAM_CHUNK_SIZE
             if support_barge_in
             else OPTIMAL_STREAM_CHUNK_SIZE
         )
         response_audio_stream = AudioStream(
-            lambda: session_manager.cancel_conversation(self.hass, conversation_id),
-            pause_before_consumer=not transcribe_output,
+            (
+                (lambda: session_manager.cancel_conversation(self.hass, conversation_id))
+                if support_barge_in
+                else None
+            ),
+            pause_before_consumer=support_barge_in and not transcribe_output,
+            enable_backpressure=support_barge_in,
         )
         response_audio_resampler = PCM24kTo16kStreamResampler()
         # Barge-in playback and the bundled 16 kHz sound cues need 16 kHz.
@@ -922,19 +979,33 @@ class LiveModelSTT(SpeechToTextEntity):
             )
 
             async def send_audio() -> None:
-                nonlocal audio_sent
+                nonlocal audio_sent, local_speech_seen
                 try:
                     first_chunk = True
                     audio_buffer = bytearray()
                     diagnostics_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
                     pcm_for_diag: list[bytes] = []
                     chunk_count = 0
+                    capture_started = time.monotonic()
+                    capture_limited = provider_vad and not support_barge_in
+                    loud_chunks = 0
 
                     _LOGGER.warning("[turn=%s] send_audio task spawned", turn_id)
 
                     async for chunk in stream:
                         if not chunk:
                             continue
+                        if (
+                            capture_limited
+                            and time.monotonic() - capture_started
+                            > MAX_PROVIDER_VAD_CAPTURE_SECONDS
+                        ):
+                            _LOGGER.warning(
+                                "[turn=%s] capture limit %.0f s reached; ending audio so the model answers",
+                                turn_id,
+                                MAX_PROVIDER_VAD_CAPTURE_SECONDS,
+                            )
+                            break
                         if first_chunk:
                             first_chunk = False
                             if chunk[:4] == b"RIFF":
@@ -947,6 +1018,10 @@ class LiveModelSTT(SpeechToTextEntity):
                         while len(audio_buffer) >= stream_chunk_size:
                             dispatch_chunk = bytes(audio_buffer[:stream_chunk_size])
                             del audio_buffer[:stream_chunk_size]
+                            if not local_speech_seen and _is_loud(dispatch_chunk):
+                                loud_chunks += 1
+                                if loud_chunks >= SPEECH_CHUNKS_NEEDED:
+                                    local_speech_seen = True
 
                             chunk_count += 1
                             if diagnostics_enabled:
@@ -1075,8 +1150,9 @@ class LiveModelSTT(SpeechToTextEntity):
                                 turn_id,
                             )
                         if response.go_away:
+                            session_manager.retire_session(conversation_id)
                             _LOGGER.warning(
-                                "[turn=%s] Gemini go_away=%s",
+                                "[turn=%s] Gemini go_away=%s (retiring session)",
                                 turn_id,
                                 response.go_away,
                             )
@@ -1262,6 +1338,13 @@ class LiveModelSTT(SpeechToTextEntity):
                                 transcription[:200],
                             )
 
+                        if (
+                            follow_up_transcript
+                            and response.output_transcript
+                            and not sound_selected
+                        ):
+                            follow_up_parts.append(response.output_transcript)
+
                         if response.input_transcript:
                             transcription = response.input_transcript
                             _LOGGER.debug(
@@ -1297,6 +1380,15 @@ class LiveModelSTT(SpeechToTextEntity):
                             await response_audio_stream.add_chunk(
                                 response_audio_resampler.flush()
                             )
+                            if (
+                                first_audio.is_set()
+                                and not support_barge_in
+                                and not esphome_client
+                            ):
+                                tail_rate = 24000 if native_rate_output else 16000
+                                await response_audio_stream.add_chunk(
+                                    b"\x00" * int(tail_rate * 2 * PHONE_TAIL_SILENCE_SECONDS)
+                                )
                             session_manager.set_turn_complete(conversation_id)
                             if support_barge_in and first_audio.is_set():
                                 # The provider turn is complete, but Home
@@ -1321,6 +1413,41 @@ class LiveModelSTT(SpeechToTextEntity):
                                 len(text_response_parts),
                             )
                             break
+                    # follow-up listening from the answer's own words. Late
+                    # transcript pieces are read for up to 1 s when the text does not end a sentence.
+                    if follow_up_transcript and follow_up_parts and not sound_selected:
+                        said = "".join(follow_up_parts)
+                        if not _answer_ends_sentence(said):
+                            try:
+                                async with asyncio.timeout(FOLLOW_UP_GRACE_SECONDS):
+                                    async for late in session.receive():
+                                        if late.go_away:
+                                            session_manager.retire_session(conversation_id)
+                                            break
+                                        if late.output_transcript:
+                                            follow_up_parts.append(late.output_transcript)
+                                            if _answer_ends_sentence("".join(follow_up_parts)):
+                                                break
+                                        if late.turn_complete or late.tool_calls or late.audio:
+                                            break
+                            except Exception as err:  # noqa: BLE001
+                                # TimeoutError is the normal end; a closed session must not
+                                # fail an answer that is already complete.
+                                if not isinstance(err, TimeoutError):
+                                    _LOGGER.debug(
+                                        "[turn=%s] late follow-up transcript read ended: %r",
+                                        turn_id,
+                                        err,
+                                    )
+                            said = "".join(follow_up_parts)
+                        if _answer_asks_question(said):
+                            session_manager.request_listen(conversation_id)
+                        _LOGGER.warning(
+                            "[turn=%s] follow-up check: asks_question=%s tail=%r",
+                            turn_id,
+                            _answer_asks_question(said),
+                            said.strip()[-60:],
+                        )
                 except asyncio.CancelledError:
                     _LOGGER.warning("[turn=%s] receive_responses cancelled", turn_id)
                     raise
@@ -1359,13 +1486,21 @@ class LiveModelSTT(SpeechToTextEntity):
                 """Release the pipeline once the live model starts producing audio."""
                 await first_audio.wait()
                 if not support_barge_in:
-                    # Do not advance Home Assistant to conversation/TTS while
-                    # Core's external VAD is still consuming microphone audio.
-                    # Some satellites otherwise stop the stream without closing
-                    # its generator, leaving both this task and the device stuck
-                    # until the response inactivity timeout. The model's audio
-                    # can safely queue in AudioStream while external VAD finishes.
-                    await send_task
+                    if provider_vad:
+                        if not send_task.done():
+                            send_task.cancel()
+                            try:
+                                await send_task
+                            except asyncio.CancelledError:
+                                pass
+                    else:
+                        # Do not advance Home Assistant to conversation/TTS while
+                        # Core's external VAD is still consuming microphone audio.
+                        # Some satellites otherwise stop the stream without closing
+                        # its generator, leaving both this task and the device stuck
+                        # until the response inactivity timeout. The model's audio
+                        # can safely queue in AudioStream while external VAD finishes.
+                        await send_task
                 if not input_transcript_parts:
                     try:
                         await asyncio.wait_for(
@@ -1405,7 +1540,19 @@ class LiveModelSTT(SpeechToTextEntity):
             try:
                 done: set[asyncio.Task[Any]] = set()
                 while not done:
-                    remaining = response_inactivity_timeout - (
+                    inactivity_limit = (
+                        min(response_inactivity_timeout, 9.0)
+                        if (
+                            provider_vad
+                            and not support_barge_in
+                            and not input_transcript_parts
+                            and not gemini_replied.is_set()
+                            and not first_audio.is_set()
+                            and not local_speech_seen
+                        )
+                        else response_inactivity_timeout
+                    )
+                    remaining = inactivity_limit - (
                         time.monotonic() - last_response_activity
                     )
                     if remaining <= 0:
@@ -1451,7 +1598,7 @@ class LiveModelSTT(SpeechToTextEntity):
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if receive_task in done:
                     if not send_task.done():
-                        if support_barge_in:
+                        if provider_vad:
                             send_task.cancel()
                             try:
                                 await send_task
@@ -1788,6 +1935,7 @@ class GeminiLiveSTT(LiveModelSTT):
     transcribe_config_key = CONF_TRANSCRIBE_GEMINI
     default_transcribe = DEFAULT_TRANSCRIBE_GEMINI
     supports_search_grounding = True
+    uses_provider_vad = True
 
     async def _async_create_client(self, api_key: str) -> GeminiLiveClient:
         """Create the Gemini provider adapter."""
