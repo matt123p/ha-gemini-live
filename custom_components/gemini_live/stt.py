@@ -94,7 +94,7 @@ from .const import (
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
-from .openai import OpenAIRealtimeClient
+from .openai import OpenAIRealtimeClient, OpenAIRealtimeError, RealtimeEndpointError
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
@@ -592,6 +592,7 @@ class LiveModelSTT(SpeechToTextEntity):
     default_system_instruction = DEFAULT_SYSTEM_INSTRUCTION
     supported_language_codes = SUPPORTED_LANGUAGES
     supports_search_grounding = False
+    supports_custom_endpoint = False
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
@@ -1766,8 +1767,11 @@ class LiveModelSTT(SpeechToTextEntity):
             support_barge_in,
         )
 
-        if not api_key and not config.get(CONF_BASE_URL):
-            # A local realtime server needs no API key, only a base URL.
+        if not api_key and not (
+            self.supports_custom_endpoint and config.get(CONF_BASE_URL)
+        ):
+            # Only a custom endpoint replaces the API key, and only for
+            # providers that support one.
             _LOGGER.error("Credentials not configured for %s", self.integration_name)
             return SpeechResult(None, SpeechResultState.ERROR)
 
@@ -1816,6 +1820,7 @@ class GPTRealtimeSTT(LiveModelSTT):
     transcribe_config_key = CONF_TRANSCRIBE_GPT
     default_transcribe = DEFAULT_TRANSCRIBE_GPT
     default_system_instruction = OPENAI_SYSTEM_INSTRUCTION
+    supports_custom_endpoint = True
 
     async def _async_create_client(self, api_key: str) -> OpenAIRealtimeClient:
         """Create an OpenAI Realtime WebSocket client.
@@ -1824,12 +1829,15 @@ class GPTRealtimeSTT(LiveModelSTT):
         the same protocol, optionally with its own bearer token.
         """
         config = {**self.entry.data, **self.entry.options}
-        return OpenAIRealtimeClient(
-            async_get_clientsession(self.hass),
-            api_key,
-            base_url=config.get(CONF_BASE_URL) or None,
-            bearer_token=config.get(CONF_BEARER_TOKEN) or None,
-        )
+        try:
+            return OpenAIRealtimeClient(
+                async_get_clientsession(self.hass),
+                api_key,
+                base_url=config.get(CONF_BASE_URL) or None,
+                bearer_token=config.get(CONF_BEARER_TOKEN) or None,
+            )
+        except RealtimeEndpointError as err:
+            raise OpenAIRealtimeError(str(err), stage="configure") from err
 
     @staticmethod
     def _api_error_message(exc: BaseException) -> str | None:

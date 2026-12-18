@@ -82,7 +82,7 @@ from .stt import (
     _user_visible_api_error,
     _validate_tool_results,
 )
-from .openai import OpenAIRealtimeClient
+from .openai import OpenAIRealtimeClient, OpenAIRealtimeError, RealtimeEndpointError
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
@@ -128,6 +128,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
     error_response = "Sorry, I could not get a response from the live model."
     supported_language_codes = SUPPORTED_LANGUAGES
     supports_search_grounding = False
+    supports_custom_endpoint = False
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Initialize the agent."""
@@ -313,8 +314,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         api_key = config.get(self.credential_config_key)
         model = config.get(CONF_MODEL)
         voice = config.get(CONF_VOICE)
-        if not api_key and not config.get(CONF_BASE_URL):
-            # A local realtime server needs no API key, only a base URL.
+        if not api_key and not (
+            self.supports_custom_endpoint and config.get(CONF_BASE_URL)
+        ):
+            # Only a custom endpoint replaces the API key, and only for
+            # providers that support one.
             _LOGGER.error("Credentials not configured for %s", self.integration_name)
             return None
 
@@ -685,6 +689,7 @@ class GPTRealtimeConversationAgent(LiveModelConversationAgent):
     default_transcribe = DEFAULT_TRANSCRIBE_GPT
     default_system_instruction = OPENAI_SYSTEM_INSTRUCTION
     error_response = "Sorry, I could not get a response from GPT Realtime."
+    supports_custom_endpoint = True
 
     async def _async_create_client(self, api_key: str) -> OpenAIRealtimeClient:
         """Create an OpenAI Realtime WebSocket client.
@@ -693,12 +698,15 @@ class GPTRealtimeConversationAgent(LiveModelConversationAgent):
         the same protocol, optionally with its own bearer token.
         """
         config = {**self.entry.data, **self.entry.options}
-        return OpenAIRealtimeClient(
-            async_get_clientsession(self.hass),
-            api_key,
-            base_url=config.get(CONF_BASE_URL) or None,
-            bearer_token=config.get(CONF_BEARER_TOKEN) or None,
-        )
+        try:
+            return OpenAIRealtimeClient(
+                async_get_clientsession(self.hass),
+                api_key,
+                base_url=config.get(CONF_BASE_URL) or None,
+                bearer_token=config.get(CONF_BEARER_TOKEN) or None,
+            )
+        except RealtimeEndpointError as err:
+            raise OpenAIRealtimeError(str(err), stage="configure") from err
 
 
 class QwenRealtimeConversationAgent(LiveModelConversationAgent):

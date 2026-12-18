@@ -103,6 +103,7 @@ from .elevenlabs import (
     async_update_agent,
 )
 from .gemini import GeminiVoice, async_list_gemini_voices
+from .openai import validate_endpoint_settings
 
 _LOGGER = logging.getLogger(__name__)
 _SPEECH_LANGUAGE_TAG = re.compile(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*")
@@ -145,6 +146,31 @@ def _model_selector(
             custom_value=custom_value,
         )
     )
+
+
+def _openai_endpoint_errors(settings: dict[str, Any]) -> dict[str, str]:
+    """Return field errors for an OpenAI Realtime endpoint and credentials."""
+    return validate_endpoint_settings(
+        endpoint=settings.get(CONF_BASE_URL),
+        api_key=settings.get(CONF_API_KEY),
+        bearer_token=settings.get(CONF_BEARER_TOKEN),
+    )
+
+
+def _apply_openai_endpoint_rules(settings: dict[str, Any]) -> dict[str, Any]:
+    """Drop credentials that do not belong to the destination being saved."""
+    endpoint = str(settings.get(CONF_BASE_URL) or "").strip()
+    settings[CONF_BASE_URL] = endpoint
+    if endpoint:
+        # A custom destination never keeps the cloud API key.
+        settings[CONF_API_KEY] = ""
+        settings[CONF_BEARER_TOKEN] = str(
+            settings.get(CONF_BEARER_TOKEN) or ""
+        ).strip()
+    else:
+        settings[CONF_BEARER_TOKEN] = ""
+        settings[CONF_API_KEY] = str(settings.get(CONF_API_KEY) or "").strip()
+    return settings
 
 
 def _elevenlabs_voice_selector(
@@ -287,6 +313,18 @@ def _provider_schema(
         if is_openai
         else GEMINI_VOICE_SELECTOR
     )
+    if is_openai:
+        # A custom endpoint may serve a voice the cloud list does not know.
+        voice_selector = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(value=name, label=f"{name} - {description}")
+                    for name, description in OPENAI_AVAILABLE_VOICES_INFO
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+                custom_value=True,
+            )
+        )
     if is_qwen:
         default_voice = QWEN_DEFAULT_VOICE
         voice_selector = _model_selector(QWEN_AVAILABLE_VOICES)
@@ -815,6 +853,17 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = selected_provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
+            if selected_provider == PROVIDER_OPENAI:
+                if errors := _openai_endpoint_errors(user_input):
+                    return self.async_show_form(
+                        step_id="provider",
+                        data_schema=_provider_schema(
+                            selected_provider, user_input, self.hass
+                        ),
+                        errors=errors,
+                        description_placeholders={"provider": "OpenAI"},
+                    )
+                user_input = _apply_openai_endpoint_rules(user_input)
             title = {
                 PROVIDER_OPENAI: "GPT Realtime",
                 PROVIDER_QWEN: "Qwen Realtime",
@@ -858,6 +907,16 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
+            if provider == PROVIDER_OPENAI:
+                if errors := _openai_endpoint_errors(user_input):
+                    return self.async_show_form(
+                        step_id="reconfigure",
+                        data_schema=_provider_schema(
+                            provider, user_input, self.hass
+                        ),
+                        errors=errors,
+                    )
+                user_input = _apply_openai_endpoint_rules(user_input)
             return self.async_update_reload_and_abort(
                 entry,
                 data_updates=user_input,
@@ -900,6 +959,16 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
+            if provider == PROVIDER_OPENAI:
+                if errors := _openai_endpoint_errors(user_input):
+                    return self.async_show_form(
+                        step_id="init",
+                        data_schema=_provider_schema(
+                            provider, user_input, self.hass
+                        ),
+                        errors=errors,
+                    )
+                user_input = _apply_openai_endpoint_rules(user_input)
             return self.async_create_entry(title="", data=user_input)
         return self.async_show_form(
             step_id="init",

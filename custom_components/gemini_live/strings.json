@@ -37,7 +37,9 @@
           "affective_dialog": "Affective dialog",
           "llm_hass_api": "LLM APIs",
           "transcribe_qwen": "Transcribe Qwen",
-          "transcribe_elevenlabs": "Transcribe ElevenLabs"
+          "transcribe_elevenlabs": "Transcribe ElevenLabs",
+          "base_url": "Realtime WebSocket URL",
+          "bearer_token": "Endpoint bearer token (optional)"
         },
         "data_description": {
           "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
@@ -126,7 +128,10 @@
       "gemini_no_voices": "No extended voices match this speech language. Try another language, clear the field, or turn off the extended voice library.",
       "gemini_invalid_voice": "Choose a voice from the current list.",
       "invalid_auth": "The API key was not accepted.",
-      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details."
+      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details.",
+      "invalid_endpoint": "Enter a complete ws:// or wss:// realtime URL.",
+      "api_key_required": "An API key is required for the OpenAI cloud endpoint.",
+      "bearer_requires_endpoint": "A bearer token requires a custom realtime URL."
     }
   },
   "options": {
@@ -159,7 +164,9 @@
           "affective_dialog": "Affective dialog",
           "llm_hass_api": "LLM APIs",
           "transcribe_qwen": "Transcribe Qwen",
-          "transcribe_elevenlabs": "Transcribe ElevenLabs"
+          "transcribe_elevenlabs": "Transcribe ElevenLabs",
+          "base_url": "Realtime WebSocket URL",
+          "bearer_token": "Endpoint bearer token (optional)"
         },
         "data_description": {
           "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
@@ -188,7 +195,10 @@
       "gemini_no_voices": "No extended voices match this speech language. Try another language, clear the field, or turn off the extended voice library.",
       "gemini_invalid_voice": "Choose a voice from the current list.",
       "invalid_auth": "The API key was not accepted.",
-      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details."
+      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details.",
+      "invalid_endpoint": "Enter a complete ws:// or wss:// realtime URL.",
+      "api_key_required": "An API key is required for the OpenAI cloud endpoint.",
+      "bearer_requires_endpoint": "A bearer token requires a custom realtime URL."
     }
   },
   "issues": {

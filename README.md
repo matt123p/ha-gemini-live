@@ -576,3 +576,43 @@ The generator uses only the Python standard library.
 ## License
 
 Gemini Live for Home Assistant is available under the [MIT License](LICENSE).
+
+## Custom realtime endpoint (experimental, branch only)
+
+The OpenAI provider accepts an optional **Realtime WebSocket URL** so a locally
+served model that speaks the same protocol can be used instead of the OpenAI
+cloud. This is not a general compatibility claim: the session update, audio
+events and tool lifecycle are still the OpenAI ones, and a server that speaks a
+different dialect will fail at session setup.
+
+Behaviour:
+
+- The URL is the complete endpoint, for example `ws://127.0.0.1:8080/v1/realtime`.
+  Nothing is appended. Only `ws://` and `wss://` are accepted, without embedded
+  credentials, query strings or fragments.
+- A custom endpoint never reuses the stored cloud API key. Leave the API key
+  blank and, if the server wants one, set the endpoint bearer token instead.
+  Saving a custom endpoint clears the API key; saving the cloud endpoint clears
+  the bearer token.
+- Prompts, audio and tool schemas are sent to that endpoint. Use `wss://` when
+  the endpoint needs a bearer token and only use a host you trust.
+- One conversation is expected to hold the only server slot. A server that
+  accepts a single call at a time is not yet coordinated across chats, so run a
+  single chat while testing.
+
+Unverified for custom endpoints: barge-in, alternate session dialects, tool
+calls not reported in `response.done`, audio-only replies without a transcript,
+and any sample rate other than 24 kHz output. Failures in those paths are
+expected to be explicit rather than silent.
+
+To capture the first three test gates, enable detailed logging for the turn and
+record: whether the entry saved (M1), the upgrade result on the server (M2), and
+the `session.updated` acknowledgement or the rejected `param` (M3). A successful
+configuration continues straight into a typed request, so use a harmless prompt
+and no exposed actuators for the first run.
+
+Offline checks for the endpoint and credential rules run without Home Assistant:
+
+```
+python -B -m unittest discover -s tests/offline -v
+```
