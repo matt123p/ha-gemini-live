@@ -112,6 +112,8 @@ class GeminiLiveTTS(TextToSpeechEntity):
     @property
     def supported_options(self) -> list[str]:
         """Return supported options."""
+        if not self._support_barge_in:
+            return []
         return [
             ATTR_PREFERRED_FORMAT,
             ATTR_PREFERRED_SAMPLE_RATE,

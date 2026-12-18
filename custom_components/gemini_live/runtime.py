@@ -6,10 +6,11 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import logging
+import time
 from typing import Any
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -32,6 +33,32 @@ AUDIO_STREAM_MAX_BUFFER_BYTES = 6400
 # close, so it must be bounded or the next question hangs indefinitely.
 SESSION_CLOSE_TIMEOUT = 3.0
 
+# bound what the turn store keeps. Answers that no client fetched (typed
+# questions, API calls, aborted pipelines) stayed in memory until 100 newer ones replaced them.
+TURN_STORE_MAXLEN = 20
+STALE_VOICE_TURN_SECONDS = 120.0
+
+
+def is_esphome_satellite(hass: HomeAssistant, device_id: str | None) -> bool:
+    """Return True if the request comes from an ESPHome voice satellite.
+
+    ESPHome satellites play the TTS stream to its end. The trailing silence pad
+    only helps phone / Android Auto players that release audio focus early, and
+    on a satellite it would delay follow-up listening.
+    """
+    if not device_id:
+        return False
+    from homeassistant.helpers import device_registry as dr  # noqa: PLC0415
+
+    device = dr.async_get(hass).async_get(device_id)
+    if device is None:
+        return False
+    for entry_id in device.config_entries:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None and entry.domain == "esphome":
+            return True
+    return False
+
 
 @dataclass(slots=True)
 class PipelineTurn:
@@ -43,6 +70,7 @@ class PipelineTurn:
     audio: bytes | AudioStream
     assistant_text_stream: TextStream | None = None
     complete_conversation: bool = False
+    created: float = field(default_factory=time.monotonic)
 
 
 class AudioStream:
@@ -61,10 +89,13 @@ class AudioStream:
         on_cancel: Callable[[], None] | None = None,
         max_buffer_bytes: int = AUDIO_STREAM_MAX_BUFFER_BYTES,
         pause_before_consumer: bool = True,
+        enable_backpressure: bool = True,
     ) -> None:
         """Initialize an audio stream."""
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._finished = False
+        # lets the conversation stage wait for the end of the answer.
+        self._finished_event = asyncio.Event()
         self._on_cancel = on_cancel
         self._max_buffer_bytes = max(1, max_buffer_bytes)
         self._buffered_bytes = 0
@@ -72,7 +103,8 @@ class AudioStream:
         # (the consumer) once enough text has arrived. Pausing the producer
         # before then would stop that text from ever arriving, so such streams
         # apply backpressure only after the consumer has attached.
-        self._backpressure = pause_before_consumer
+        self._enable_backpressure = enable_backpressure
+        self._backpressure = pause_before_consumer and enable_backpressure
         self._can_produce = asyncio.Event()
         self._can_produce.set()
         self._interrupt_callbacks: set[Callable[[], None]] = set()
@@ -104,6 +136,16 @@ class AudioStream:
             self._finished = True
             self._queue.put_nowait(None)
             self._can_produce.set()
+            self._finished_event.set()
+
+    async def async_wait_finished(self, timeout: float) -> bool:
+        """Wait until the producer has finished this response."""
+        try:
+            async with asyncio.timeout(timeout):
+                await self._finished_event.wait()
+        except TimeoutError:
+            return False
+        return True
 
     def interrupt(self) -> None:
         """Discard queued audio without ending the stream.
@@ -149,7 +191,7 @@ class AudioStream:
     async def async_chunks(self) -> AsyncGenerator[bytes]:
         """Yield buffered and future PCM chunks."""
         consumed = False
-        self._backpressure = True
+        self._backpressure = self._enable_backpressure
         try:
             while (chunk := await self._queue.get()) is not None:
                 self._buffered_bytes -= len(chunk)
@@ -199,21 +241,25 @@ class TurnStore:
 
     def __init__(self) -> None:
         """Initialize the turn store."""
-        self._voice_turns: deque[PipelineTurn] = deque(maxlen=100)
-        self._audio: deque[tuple[str, bytes | AudioStream]] = deque(maxlen=100)
-        self._streaming_audio: deque[tuple[TextStream, AudioStream]] = deque(maxlen=100)
+        self._voice_turns: deque[PipelineTurn] = deque(maxlen=TURN_STORE_MAXLEN)
+        self._audio: deque[tuple[str, bytes | AudioStream]] = deque(maxlen=TURN_STORE_MAXLEN)
+        self._streaming_audio: deque[tuple[TextStream, AudioStream]] = deque(maxlen=TURN_STORE_MAXLEN)
 
     def add_voice_turn(self, turn: PipelineTurn) -> None:
         """Store a voice turn for the conversation stage."""
         self._discard_stale_voice_audio()
-        self._voice_turns = deque(
-            (
-                existing_turn
-                for existing_turn in self._voice_turns
-                if existing_turn.conversation_id != turn.conversation_id
-            ),
-            maxlen=100,
-        )
+        now = time.monotonic()
+        kept: deque[PipelineTurn] = deque(maxlen=TURN_STORE_MAXLEN)
+        for existing_turn in self._voice_turns:
+            if existing_turn.conversation_id == turn.conversation_id:
+                continue
+            if now - existing_turn.created > STALE_VOICE_TURN_SECONDS:
+                # Never taken by a conversation stage (aborted pipeline): release its audio.
+                if isinstance(existing_turn.audio, AudioStream):
+                    existing_turn.audio.finish()
+                continue
+            kept.append(existing_turn)
+        self._voice_turns = kept
         self._voice_turns.append(turn)
 
     def _discard_stale_voice_audio(self) -> None:
@@ -229,7 +275,7 @@ class TurnStore:
                 for text, audio in self._audio
                 if not isinstance(audio, AudioStream)
             ),
-            maxlen=100,
+            maxlen=TURN_STORE_MAXLEN,
         )
         self._streaming_audio.clear()
 
