@@ -186,25 +186,14 @@ class GeminiLiveSession:
 
         if not audio:
             return
-        if not self._support_barge_in and not self._audio_activity_started:
-            await self._session.send_realtime_input(activity_start=types.ActivityStart())
-            self._audio_activity_started = True
-            self.last_outgoing = "realtime activity_start"
         await self._session.send_realtime_input(
             audio=types.Blob(data=audio, mime_type="audio/pcm;rate=16000")
         )
         self.last_outgoing = f"realtime audio chunk ({len(audio)} bytes)"
 
     async def end_audio(self) -> None:
-        if self._support_barge_in:
-            await self._session.send_realtime_input(audio_stream_end=True)
-            self.last_outgoing = "realtime audio_stream_end"
-        elif self._audio_activity_started:
-            from google.genai import types  # noqa: PLC0415
-
-            await self._session.send_realtime_input(activity_end=types.ActivityEnd())
-            self._audio_activity_started = False
-            self.last_outgoing = "realtime activity_end"
+        await self._session.send_realtime_input(audio_stream_end=True)
+        self.last_outgoing = "realtime audio_stream_end"
 
     async def send_text(self, text: str) -> None:
         if self._support_barge_in:
@@ -336,29 +325,23 @@ def _gemini_config(config: LiveConfig) -> dict[str, Any]:
         "speech_config": speech_config,
         "system_instruction": {"parts": [{"text": config.system_instruction}]},
         "input_audio_transcription": {},
+        # Use Gemini's native semantic VAD so natural mid-sentence pauses
+        # (especially bilingual or children's speech) are not chopped off by
+        # Core's 0.7 s external silence timer.
         "realtime_input_config": {
-            # HA already bounds the microphone stream in non-barge-in mode.
-            # Mark that activity explicitly rather than detecting speech twice.
-            "automatic_activity_detection": {"disabled": True},
-            # Gemini defaults to interrupting an in-progress response when new
-            # activity is detected. Disable that behaviour explicitly unless
-            # the user has opted into barge-in; some satellites keep sending
-            # microphone audio while the model starts its response.
-            "activity_handling": "NO_INTERRUPTION",
-            "turn_coverage": "TURN_INCLUDES_ONLY_ACTIVITY"
-        },
-    }
-    if config.support_barge_in:
-        # START_OF_ACTIVITY_INTERRUPTS is Gemini's barge-in mode: new user
-        # speech interrupts the current generation. Set explicitly so the
-        # behaviour is deterministic and tied to the configuration option.
-        result["realtime_input_config"] = {
             "automatic_activity_detection": {
                 "disabled": False,
+                "end_of_speech_sensitivity": "END_SENSITIVITY_LOW",
+                "silence_duration_ms": 1100,
             },
-            "activity_handling": "START_OF_ACTIVITY_INTERRUPTS",
+            "activity_handling": (
+                "START_OF_ACTIVITY_INTERRUPTS"
+                if config.support_barge_in
+                else "NO_INTERRUPTION"
+            ),
             "turn_coverage": "TURN_INCLUDES_ONLY_ACTIVITY",
-        }
+        },
+    }
     if config.transcribe_output:
         result["output_audio_transcription"] = {}
     if supports_affective_dialog(config.model) and config.affective_dialog:
@@ -413,8 +396,12 @@ def _gemini_tool(
 def _interaction_status(response: Any) -> str | None:
     """Normalize an SDK interaction-status enum or string."""
     status = getattr(response, "interaction_status", None)
+    if status is None and isinstance(extra := getattr(response, "model_extra", None), dict):
+        status = extra.get("interactionStatus") or extra.get("interaction_status")
     if status is None and (content := getattr(response, "server_content", None)):
         status = getattr(content, "interaction_status", None)
+        if status is None and isinstance(cextra := getattr(content, "model_extra", None), dict):
+            status = cextra.get("interactionStatus") or cextra.get("interaction_status")
     if status is None:
         return None
     value = getattr(status, "value", status)
