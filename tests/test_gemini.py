@@ -235,6 +235,9 @@ def test_gemini_config_38_live_tools_opt_into_blocking_behaviour():
         ("gemini-4-live", "low", "low", "NON_BLOCKING"),
         ("gemini-4-live", "medium", "medium", "NON_BLOCKING"),
         ("gemini-4-live", "high", "high", "NON_BLOCKING"),
+        ("gemini-live-1", None, None, "BLOCKING"),
+        ("gemini-live-1", "minimal", None, "BLOCKING"),
+        ("gemini-live-1", "medium", "medium", "NON_BLOCKING"),
         ("gemini-3.8-live-extended-thinking", None, "low", "NON_BLOCKING"),
         ("gemini-3.8-live-extended-thinking", "high", "high", "NON_BLOCKING"),
         ("gemini-3.8-live", "high", None, "BLOCKING"),
@@ -258,10 +261,11 @@ def test_gemini_config_thinking_levels_and_tool_behavior(
     )
 
 
-def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
+@pytest.mark.parametrize("model", ["gemini-4-live", "gemini-live-1"])
+def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale(model):
     config = _gemini_config(
         _make_config(
-            model="gemini-4-live",
+            model=model,
             voice="en-gb-storyteller-4",
             speech_language="en-GB",
             use_extended_voices=True,
@@ -448,7 +452,11 @@ async def test_gemini_plain_turn_complete_remains_terminal_marker():
 
 @pytest.mark.parametrize(
     ("model", "expected_receives"),
-    [("gemini-4-live", 3), ("gemini-3.8-live-extended-thinking", 2)],
+    [
+        ("gemini-4-live", 3),
+        ("gemini-live-1", 3),
+        ("gemini-3.8-live-extended-thinking", 2),
+    ],
 )
 async def test_gemini_4_thinking_tracks_status_across_utterances(model, expected_receives):
     sdk_session = _TurnBoundedFakeSDKSession(

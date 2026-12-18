@@ -71,7 +71,6 @@ from .const import (
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
     GEMINI_4_DEFAULT_THINKING_LEVEL,
-    GEMINI_4_LIVE_MODEL,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
@@ -91,6 +90,7 @@ from .const import (
     CONF_TRANSCRIBE_QWEN,
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
+    is_gemini_4_family,
 )
 from .openai import OpenAIRealtimeClient
 from .nova import NovaBedrockClient
@@ -814,7 +814,7 @@ class LiveModelSTT(SpeechToTextEntity):
             thinking_level=config.get(
                 CONF_THINKING_LEVEL,
                 GEMINI_4_DEFAULT_THINKING_LEVEL
-                if model == GEMINI_4_LIVE_MODEL
+                if is_gemini_4_family(model)
                 else DEFAULT_THINKING_LEVEL,
             ),
         )

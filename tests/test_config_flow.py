@@ -60,6 +60,7 @@ def test_gemini_models_use_dropdown_and_include_extended_thinking() -> None:
 
     assert model_selector.config["mode"] == "dropdown"
     assert GEMINI_4_LIVE_MODEL in _available_models(schema)
+    assert "gemini-live-1" in _available_models(schema)
     assert "gemini-3.8-live-extended-thinking" in _available_models(schema)
 
 
@@ -230,6 +231,7 @@ def test_show_text_setting_is_removed() -> None:
     ("model", "choices"),
     [
         (GEMINI_4_LIVE_MODEL, ["minimal", "low", "medium", "high"]),
+        ("gemini-live-1", ["minimal", "low", "medium", "high"]),
         ("gemini-3.8-live-extended-thinking", [DEFAULT_THINKING_LEVEL, "medium", "high"]),
         ("gemini-3.8-live", []),
         ("gemini-3.1-flash-live-preview", []),
