@@ -4,6 +4,10 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+- Strengthened the prompt and `keep_listening` tool description for conditional
+  follow-ups. The assistant is now instructed to clarify ambiguous requests
+  and call `keep_listening` before speaking whenever it expects a reply.
+
 - Added Gemini Live 1 (`gemini-live-1`), Google's successor to Gemini 4 Live.
   It shares Gemini 4 Live's **Minimal** (default), **Low**, **Medium**, and
   **High** thinking levels, speech language or region choice, extended voice

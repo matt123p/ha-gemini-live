@@ -201,18 +201,26 @@ _END_CONVERSATION_INSTRUCTION = (
 )
 
 _KEEP_LISTENING_INSTRUCTION = (
-    "Home Assistant stops listening after each reply unless you ask it not to. "
-    f"If your reply asks the user a question they need to answer, call "
-    f"{KEEP_LISTENING_TOOL_NAME} FIRST, before speaking, so the microphone stays "
-    "open for their answer. Do not call it for replies that don't ask anything."
+    "If a request is ambiguous or missing essential information, ask one short "
+    "clarifying question instead of guessing. Whenever you expect the user to "
+    f"reply, you MUST call {KEEP_LISTENING_TOOL_NAME} BEFORE speaking. This "
+    "includes asking for clarification, requesting confirmation, offering a "
+    "choice, or asking whether to take another action. Without this call, Home "
+    "Assistant closes the microphone and the user must wake it again to answer. "
+    f"For example, if the user says 'Set a timer', call {KEEP_LISTENING_TOOL_NAME} "
+    "first, then ask 'For how long?' If two lights match their request, call "
+    f"{KEEP_LISTENING_TOOL_NAME} first, then ask which one they mean. "
+    "Do not call it when no reply is expected. Do not routinely ask whether "
+    "the user needs anything else."
 )
 
 _KEEP_LISTENING_TOOL = LiveTool(
     name=KEEP_LISTENING_TOOL_NAME,
     description=(
-        "Call this BEFORE speaking a reply that asks the user a question, so Home "
-        "Assistant keeps the microphone open for their answer. Do not call it for "
-        "replies that don't ask anything."
+        "REQUIRED before speaking whenever you expect the user to reply. Keeps "
+        "the microphone open for their answer. Call before asking for missing "
+        "details, confirmation, or a choice, even if you already used another "
+        "tool this turn. Skip when no reply is expected."
     ),
     parameters={
         "type": "object",
