@@ -70,7 +70,7 @@ from .const import (
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
-    GEMINI_4_DEFAULT_THINKING_LEVEL,
+    MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
@@ -813,7 +813,7 @@ class LiveModelSTT(SpeechToTextEntity):
             search_grounding=(self.supports_search_grounding and encourage_web_search),
             thinking_level=config.get(
                 CONF_THINKING_LEVEL,
-                GEMINI_4_DEFAULT_THINKING_LEVEL
+                MINIMAL_THINKING_LEVEL
                 if model in MINIMAL_THINKING_MODELS
                 else DEFAULT_THINKING_LEVEL,
             ),

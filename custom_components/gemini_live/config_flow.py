@@ -55,8 +55,7 @@ from .const import (
     DEFAULT_VOICE,
     DOMAIN,
     EXTENDED_VOICES_MODELS,
-    GEMINI_4_DEFAULT_THINKING_LEVEL,
-    GEMINI_4_THINKING_LEVELS,
+    MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
     NOVA_AVAILABLE_MODELS,
     NOVA_AVAILABLE_VOICES,
@@ -91,6 +90,7 @@ from .const import (
     SPEECH_LANGUAGE_MODELS,
     SUPPORTED_LANGUAGES,
     THINKING_LEVELS,
+    THINKING_LEVELS_WITH_MINIMAL,
     supports_affective_dialog,
     supports_thinking_level,
 )
@@ -541,10 +541,10 @@ def _provider_schema(
         thinking_levels = THINKING_LEVELS
         thinking_level = current.get(CONF_THINKING_LEVEL, DEFAULT_THINKING_LEVEL)
         if model in MINIMAL_THINKING_MODELS:
-            thinking_levels = GEMINI_4_THINKING_LEVELS
+            thinking_levels = THINKING_LEVELS_WITH_MINIMAL
             thinking_level = current.get(CONF_THINKING_LEVEL)
             if thinking_level not in thinking_levels:
-                thinking_level = GEMINI_4_DEFAULT_THINKING_LEVEL
+                thinking_level = MINIMAL_THINKING_LEVEL
         fields[
             vol.Optional(CONF_THINKING_LEVEL, default=thinking_level)
         ] = _model_selector(thinking_levels)
