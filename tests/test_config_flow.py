@@ -32,6 +32,7 @@ from gemini_live.const import (
     DEFAULT_THINKING_LEVEL,
     DEFAULT_SUPPORT_BARGE_IN,
     GEMINI_4_LIVE_MODEL,
+    GEMINI_LIVE_1_MODEL,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_PERSONAPLEX,
@@ -59,6 +60,7 @@ def test_gemini_models_use_dropdown_and_include_extended_thinking() -> None:
     model_selector = _validator(schema, CONF_MODEL)
 
     assert model_selector.config["mode"] == "dropdown"
+    assert GEMINI_LIVE_1_MODEL in _available_models(schema)
     assert GEMINI_4_LIVE_MODEL in _available_models(schema)
     assert "gemini-3.8-live-extended-thinking" in _available_models(schema)
 
@@ -229,6 +231,7 @@ def test_show_text_setting_is_removed() -> None:
 @pytest.mark.parametrize(
     ("model", "choices"),
     [
+        (GEMINI_LIVE_1_MODEL, ["minimal", "low", "medium", "high"]),
         (GEMINI_4_LIVE_MODEL, ["minimal", "low", "medium", "high"]),
         ("gemini-3.8-live-extended-thinking", [DEFAULT_THINKING_LEVEL, "medium", "high"]),
         ("gemini-3.8-live", []),

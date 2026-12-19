@@ -13,7 +13,10 @@ from .const import (
     DEFAULT_THINKING_LEVEL,
     DEFAULT_VOICE,
     EXTENDED_THINKING_MODEL,
+    EXTENDED_VOICES_MODELS,
     GEMINI_4_LIVE_MODEL,
+    GEMINI_LIVE_1_MODEL,
+    MINIMAL_THINKING_MODELS,
     SPEECH_LANGUAGE_MODELS,
     THINKING_LEVELS,
     supports_affective_dialog,
@@ -36,7 +39,11 @@ _SUPPORTED_SCHEMA_KEYS = {
 # Model generations whose default function-calling mode is asynchronous
 # (NON_BLOCKING). Opt into BLOCKING for fast sessions. Background thinking
 # requires NON_BLOCKING declarations and uses a separate interaction lifecycle.
-_ASYNC_FUNCTION_CALLING_MODEL_PREFIXES = ("gemini-3.8", GEMINI_4_LIVE_MODEL)
+_ASYNC_FUNCTION_CALLING_MODEL_PREFIXES = (
+    "gemini-3.8",
+    GEMINI_4_LIVE_MODEL,
+    GEMINI_LIVE_1_MODEL,
+)
 
 
 def _uses_async_function_calling(model: str | None) -> bool:
@@ -131,7 +138,8 @@ class _GeminiConnect:
         )
         self._support_barge_in = config.support_barge_in
         self._gemini_4_thinking = (
-            config.model == GEMINI_4_LIVE_MODEL and "thinking_config" in session_config
+            config.model in MINIMAL_THINKING_MODELS
+            and "thinking_config" in session_config
         )
         self._extended_thinking = (
             config.model == EXTENDED_THINKING_MODEL or self._gemini_4_thinking
@@ -321,7 +329,7 @@ class GeminiLiveSession:
 
 def _gemini_config(config: LiveConfig) -> dict[str, Any]:
     voice_config: dict[str, Any]
-    if config.use_extended_voices and config.model == GEMINI_4_LIVE_MODEL:
+    if config.use_extended_voices and config.model in EXTENDED_VOICES_MODELS:
         voice_config = {"voice": config.voice}
     else:
         voice = DEFAULT_VOICE if config.use_extended_voices else config.voice
@@ -376,7 +384,8 @@ def _gemini_config(config: LiveConfig) -> dict[str, Any]:
             "thinking_level": config.thinking_level or DEFAULT_THINKING_LEVEL
         }
     elif (
-        config.model == GEMINI_4_LIVE_MODEL and config.thinking_level in THINKING_LEVELS
+        config.model in MINIMAL_THINKING_MODELS
+        and config.thinking_level in THINKING_LEVELS
     ):
         result["thinking_config"] = {"thinking_level": config.thinking_level}
     if config.search_grounding:

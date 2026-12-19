@@ -230,6 +230,11 @@ def test_gemini_config_38_live_tools_opt_into_blocking_behaviour():
 @pytest.mark.parametrize(
     ("model", "level", "expected_level", "behavior"),
     [
+        ("gemini-live-1", None, None, "BLOCKING"),
+        ("gemini-live-1", "minimal", None, "BLOCKING"),
+        ("gemini-live-1", "low", "low", "NON_BLOCKING"),
+        ("gemini-live-1", "medium", "medium", "NON_BLOCKING"),
+        ("gemini-live-1", "high", "high", "NON_BLOCKING"),
         ("gemini-4-live", None, None, "BLOCKING"),
         ("gemini-4-live", "minimal", None, "BLOCKING"),
         ("gemini-4-live", "low", "low", "NON_BLOCKING"),
@@ -258,10 +263,11 @@ def test_gemini_config_thinking_levels_and_tool_behavior(
     )
 
 
-def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
+@pytest.mark.parametrize("model", ["gemini-live-1", "gemini-4-live"])
+def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale(model):
     config = _gemini_config(
         _make_config(
-            model="gemini-4-live",
+            model=model,
             voice="en-gb-storyteller-4",
             speech_language="en-GB",
             use_extended_voices=True,
@@ -280,6 +286,7 @@ def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale():
 
 def test_gemini_speech_locale_is_optional_and_gated_by_model():
     for model, language, expected in (
+        ("gemini-live-1", "de-DE", {"language_code": "de-DE"}),
         ("gemini-4-live", "", {}),
         ("gemini-3.8-live", "en-AU", {"language_code": "en-AU"}),
         ("gemini-3.8-live-extended-thinking", "en-GB", {"language_code": "en-GB"}),
@@ -448,7 +455,11 @@ async def test_gemini_plain_turn_complete_remains_terminal_marker():
 
 @pytest.mark.parametrize(
     ("model", "expected_receives"),
-    [("gemini-4-live", 3), ("gemini-3.8-live-extended-thinking", 2)],
+    [
+        ("gemini-live-1", 3),
+        ("gemini-4-live", 3),
+        ("gemini-3.8-live-extended-thinking", 2),
+    ],
 )
 async def test_gemini_4_thinking_tracks_status_across_utterances(model, expected_receives):
     sdk_session = _TurnBoundedFakeSDKSession(
