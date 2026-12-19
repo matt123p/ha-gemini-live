@@ -4,6 +4,10 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+- Added Gemini Live 1 (`gemini-live-1`), Google's successor to Gemini 4 Live.
+  It shares Gemini 4 Live's **Minimal** (default), **Low**, **Medium**, and
+  **High** thinking levels, speech language or region choice, extended voice
+  library, and tool-call handling.
 - Replaced the AWS Bedrock SDK with a direct HTTP/2 client for Nova Sonic.
   Installing Gemini Live no longer downgrades the AWS CRT dependency used by
   LG ThinQ. Existing Nova credentials and model selections still work with
