@@ -25,6 +25,7 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_MODEL,
     CONF_PROVIDER,
+    CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
     CONF_SYSTEM_INSTRUCTION,
     CONF_THINKING_LEVEL,
@@ -35,6 +36,7 @@ from .const import (
     CONF_SPEECH_LANGUAGE,
     CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
+    DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_THINKING_LEVEL,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
@@ -84,11 +86,25 @@ from .openai import OpenAIRealtimeClient
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
-from .runtime import AudioStream, new_conversation_id
+from .runtime import AudioStream, TextStream, is_esphome_satellite, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
 from .utils import pcm_to_wav, resample_24k_to_16k
 
 _LOGGER = logging.getLogger(__name__)
+
+# Gemini sends output transcripts independently of
+# other server messages, so the last words can arrive after turn_complete.
+LATE_TRANSCRIPT_GRACE_SECONDS = 1.0
+# stand-in answer text for voice turns without transcripts. It must be longer than
+# Home Assistant's 60-character threshold (assist_pipeline STREAM_RESPONSE_CHARS) so speech starts streaming at once.
+_FOLLOW_UP_PAD = "(spoken answer, text off for speed)"
+
+_SENTENCE_END = (".", "!", "?", "…", '"', "”", "»", ")")
+
+
+def _ends_sentence(text: str) -> bool:
+    """Return True when a transcript already ends a sentence."""
+    return text.rstrip().endswith(_SENTENCE_END)
 
 
 async def async_setup_entry(
@@ -378,7 +394,10 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 _clear_api_issues(self.hass, self.entry, self.integration_domain)
                 await session.send_text(user_text)
 
-                async with asyncio.timeout(30):
+                response_timeout = float(
+                    config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
+                )
+                async with asyncio.timeout(response_timeout):
                     async for response in session.receive():
                         if response.tool_calls:
                             function_responses = []
@@ -488,6 +507,39 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                 )
                                 continue
                             break
+                # Late transcript pieces (seen as a trailing "…, " fragment): read for up to
+                # 1 s more, only when the text does not already end a sentence.
+                if (
+                    not sound_selected
+                    and text_response_parts
+                    and not _ends_sentence("".join(text_response_parts))
+                ):
+                    try:
+                        async with asyncio.timeout(LATE_TRANSCRIPT_GRACE_SECONDS):
+                            async for late in session.receive():
+                                if late.output_transcript:
+                                    text_response_parts.append(late.output_transcript)
+                                    if _ends_sentence("".join(text_response_parts)):
+                                        break
+                                if late.turn_complete or late.tool_calls or late.audio:
+                                    break
+                    except Exception as err:  # noqa: BLE001
+                        # TimeoutError is the normal end; a closed session must not
+                        # fail an answer that is already complete.
+                        if not isinstance(err, TimeoutError):
+                            _LOGGER.debug(
+                                "[turn=%s] late transcript read ended: %r", turn_id, err
+                            )
+                if (
+                    resampled_pcm_chunks
+                    and not sound_selected
+                    and not is_esphome_satellite(self.hass, user_input.device_id)
+                ):
+                    resampled_pcm_chunks.append(b"\x00" * (16000 * 2))
+                    wav_data = pcm_to_wav(
+                        b"".join(resampled_pcm_chunks),
+                        16000,
+                    )
         except TimeoutError:
             _LOGGER.error(
                 "[turn=%s] %s text path timed out", turn_id, self.integration_name
@@ -605,6 +657,43 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 assistant_text = (
                     voice_turn.assistant_text_stream.text or fallback_assistant_text
                 )
+            elif isinstance(voice_turn.audio, AudioStream) and follow_up_only_after_question(
+                {**self.entry.data, **self.entry.options}
+            ):
+                # without transcripts the follow-up decision was taken
+                # as soon as the first audio arrived, so a keep_listening call made a moment later or
+                # while Gemini speaks never counted, and Home Assistant never listened for the answer.
+                # Stream a stand-in text (speech starts at once), keep the turn open until Gemini has
+                # finished this answer, then decide.
+                assistant_text = f"{fallback_assistant_text} {_FOLLOW_UP_PAD}"
+                if len(assistant_text) <= 60:
+                    assistant_text += " " + "." * (61 - len(assistant_text))
+                placeholder_stream = TextStream()
+                placeholder_stream.add_chunk(assistant_text)
+                placeholder_stream.finish()
+                turn_store.add_streaming_audio(placeholder_stream, voice_turn.audio)
+                answer_audio = voice_turn.audio
+                wait_seconds = float(
+                    {**self.entry.data, **self.entry.options}.get(
+                        CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT
+                    )
+                )
+
+                async def placeholder_deltas():
+                    """Give Home Assistant the stand-in text, then wait for the answer's end."""
+                    yield {"role": "assistant"}
+                    yield {"content": assistant_text}
+                    if not await answer_audio.async_wait_finished(wait_seconds):
+                        _LOGGER.warning(
+                            "Follow-up decision: the answer did not finish within %.0f s",
+                            wait_seconds,
+                        )
+
+                async for _content in chat_log.async_add_delta_content_stream(
+                    self.entity_id,
+                    placeholder_deltas(),
+                ):
+                    pass
             else:
                 assistant_text = fallback_assistant_text
                 turn_store.add_audio(assistant_text, voice_turn.audio)
