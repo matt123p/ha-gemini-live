@@ -56,9 +56,9 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_VOICE,
     DOMAIN,
-    GEMINI_4_DEFAULT_THINKING_LEVEL,
-    GEMINI_4_LIVE_MODEL,
-    GEMINI_4_THINKING_LEVELS,
+    EXTENDED_VOICES_MODELS,
+    MINIMAL_THINKING_LEVEL,
+    MINIMAL_THINKING_MODELS,
     NOVA_AVAILABLE_MODELS,
     NOVA_AVAILABLE_VOICES,
     NOVA_DEFAULT_MODEL,
@@ -92,6 +92,7 @@ from .const import (
     SPEECH_LANGUAGE_MODELS,
     SUPPORTED_LANGUAGES,
     THINKING_LEVELS,
+    THINKING_LEVELS_WITH_MINIMAL,
     supports_affective_dialog,
     supports_thinking_level,
 )
@@ -447,7 +448,7 @@ def _provider_schema(
                 mode=selector.SelectSelectorMode.DROPDOWN,
             )
         )
-    if is_gemini and model == GEMINI_4_LIVE_MODEL:
+    if is_gemini and model in EXTENDED_VOICES_MODELS:
         fields[
             vol.Optional(
                 CONF_USE_EXTENDED_VOICES,
@@ -456,7 +457,7 @@ def _provider_schema(
         ] = selector.BooleanSelector()
     if (
         is_gemini
-        and model == GEMINI_4_LIVE_MODEL
+        and model in EXTENDED_VOICES_MODELS
         and current.get(CONF_USE_EXTENDED_VOICES)
     ):
         if gemini_voices:
@@ -606,11 +607,11 @@ def _provider_schema(
     if is_gemini and supports_thinking_level(model):
         thinking_levels = THINKING_LEVELS
         thinking_level = current.get(CONF_THINKING_LEVEL, DEFAULT_THINKING_LEVEL)
-        if model == GEMINI_4_LIVE_MODEL:
-            thinking_levels = GEMINI_4_THINKING_LEVELS
+        if model in MINIMAL_THINKING_MODELS:
+            thinking_levels = THINKING_LEVELS_WITH_MINIMAL
             thinking_level = current.get(CONF_THINKING_LEVEL)
             if thinking_level not in thinking_levels:
-                thinking_level = GEMINI_4_DEFAULT_THINKING_LEVEL
+                thinking_level = MINIMAL_THINKING_LEVEL
         fields[
             vol.Optional(CONF_THINKING_LEVEL, default=thinking_level)
         ] = _model_selector(thinking_levels)
@@ -638,7 +639,7 @@ def _needs_model_specific_refresh(user_input: dict[str, Any]) -> bool:
         (supports_thinking_level(model) and CONF_THINKING_LEVEL not in user_input)
         or (supports_affective_dialog(model) and CONF_AFFECTIVE_DIALOG not in user_input)
         or (model in SPEECH_LANGUAGE_MODELS and CONF_SPEECH_LANGUAGE not in user_input)
-        or (model == GEMINI_4_LIVE_MODEL and CONF_USE_EXTENDED_VOICES not in user_input)
+        or (model in EXTENDED_VOICES_MODELS and CONF_USE_EXTENDED_VOICES not in user_input)
     )
 
 
@@ -663,7 +664,8 @@ class _GeminiSpeechFlow:
         if (
             self._displayed_model is not None
             and model != self._displayed_model
-            and GEMINI_4_LIVE_MODEL in (model, self._displayed_model)
+            and (model in MINIMAL_THINKING_MODELS)
+            != (self._displayed_model in MINIMAL_THINKING_MODELS)
         ):
             settings.pop(CONF_THINKING_LEVEL, None)
         refresh = user_input is None or _needs_model_specific_refresh(settings)
@@ -674,7 +676,7 @@ class _GeminiSpeechFlow:
         )
         if language == _GEMINI_DEFAULT_LANGUAGE:
             language = ""
-        extended = model == GEMINI_4_LIVE_MODEL and settings.get(
+        extended = model in EXTENDED_VOICES_MODELS and settings.get(
             CONF_USE_EXTENDED_VOICES, False
         )
         settings[CONF_SPEECH_LANGUAGE] = language

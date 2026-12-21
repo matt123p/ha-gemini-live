@@ -32,6 +32,7 @@ from gemini_live.const import (
     DEFAULT_THINKING_LEVEL,
     DEFAULT_SUPPORT_BARGE_IN,
     GEMINI_4_LIVE_MODEL,
+    GEMINI_LIVE_1_MODEL,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_PERSONAPLEX,
@@ -59,6 +60,7 @@ def test_gemini_models_use_dropdown_and_include_extended_thinking() -> None:
     model_selector = _validator(schema, CONF_MODEL)
 
     assert model_selector.config["mode"] == "dropdown"
+    assert GEMINI_LIVE_1_MODEL in _available_models(schema)
     assert GEMINI_4_LIVE_MODEL in _available_models(schema)
     assert "gemini-3.8-live-extended-thinking" in _available_models(schema)
 
@@ -229,6 +231,7 @@ def test_show_text_setting_is_removed() -> None:
 @pytest.mark.parametrize(
     ("model", "choices"),
     [
+        (GEMINI_LIVE_1_MODEL, ["minimal", "low", "medium", "high"]),
         (GEMINI_4_LIVE_MODEL, ["minimal", "low", "medium", "high"]),
         ("gemini-3.8-live-extended-thinking", [DEFAULT_THINKING_LEVEL, "medium", "high"]),
         ("gemini-3.8-live", []),
@@ -244,11 +247,11 @@ def test_thinking_levels_and_defaults_for_each_model(model, choices) -> None:
         assert schema({})[CONF_THINKING_LEVEL] == choices[0]
 
 
-async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch) -> None:
+def _thinking_options_flow(monkeypatch, model):
     entry = SimpleNamespace(
         data={
             CONF_API_KEY: "key",
-            CONF_MODEL: "gemini-3.8-live-extended-thinking",
+            CONF_MODEL: model,
             CONF_THINKING_LEVEL: "high",
         },
         options={},
@@ -259,7 +262,28 @@ async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch
     flow.hass = SimpleNamespace()
     flow.flow_id = "test"
     flow.handler = "test-entry"
+    return flow
 
+
+@pytest.mark.parametrize(
+    "source,target",
+    [
+        (GEMINI_4_LIVE_MODEL, GEMINI_LIVE_1_MODEL),
+        (GEMINI_LIVE_1_MODEL, GEMINI_4_LIVE_MODEL),
+    ],
+)
+async def test_switching_minimal_thinking_models_preserves_level(
+    monkeypatch, source, target
+) -> None:
+    flow = _thinking_options_flow(monkeypatch, source)
+    form = await flow.async_step_init()
+    result = await flow.async_step_init(form["data_schema"]({CONF_MODEL: target}))
+    assert result["data"][CONF_MODEL] == target
+    assert result["data"][CONF_THINKING_LEVEL] == "high"
+
+
+async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch) -> None:
+    flow = _thinking_options_flow(monkeypatch, "gemini-3.8-live-extended-thinking")
     form = await flow.async_step_init()
     assert form["data_schema"]({})[CONF_THINKING_LEVEL] == "high"
     form = await flow.async_step_init(

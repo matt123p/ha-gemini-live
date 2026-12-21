@@ -4,6 +4,20 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+- Strengthened the prompt and `keep_listening` tool description for conditional
+  follow-ups. The assistant is now instructed to clarify ambiguous requests
+  and call `keep_listening` before speaking whenever it expects a reply.
+
+- Added Gemini Live 1 (`gemini-live-1`), Google's successor to Gemini 4 Live.
+  It shares Gemini 4 Live's **Minimal** (default), **Low**, **Medium**, and
+  **High** thinking levels, speech language or region choice, extended voice
+  library, and tool-call handling.
+  [@srwi](https://github.com/srwi) implemented support and added tests in
+  [PR #26](https://github.com/matt123p/ha-gemini-live/pull/26).
+  [@reefbarman](https://github.com/reefbarman) contributed the documentation
+  and tested on a Voice PE and Echo Dot 3 in
+  [PR #28](https://github.com/matt123p/ha-gemini-live/pull/28).
+
 - Replaced the AWS Bedrock SDK with a direct HTTP/2 client for Nova Sonic.
   Installing Gemini Live no longer downgrades the AWS CRT dependency used by
   LG ThinQ. Existing Nova credentials and model selections still work with
