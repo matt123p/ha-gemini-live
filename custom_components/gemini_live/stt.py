@@ -27,6 +27,7 @@ from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import chat_session, llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
@@ -81,6 +82,7 @@ from .const import (
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_TRANSCRIBE_ELEVENLABS,
@@ -89,6 +91,7 @@ from .const import (
     ELEVENLABS_SUPPORTED_LANGUAGES,
     ELEVENLABS_SYSTEM_INSTRUCTION,
     CONF_TRANSCRIBE_QWEN,
+    QWEN_CN_REALTIME_URL,
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
@@ -572,6 +575,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeSTT,
         PROVIDER_QWEN: QwenRealtimeSTT,
+        PROVIDER_QWEN_CN: QwenChinaSTT,
         PROVIDER_NOVA: NovaBedrockSTT,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsSTT,
     }.get(provider, GeminiLiveSTT)
@@ -602,8 +606,16 @@ class LiveModelSTT(SpeechToTextEntity):
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
         self.entry = entry
-        self._attr_name = self.integration_name
+        config = {**entry.data, **entry.options}
+        self._attr_has_entity_name = True
         self._attr_unique_id = f"{entry.entry_id}_stt"
+        self._attr_translation_key = "live_stt"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=getattr(entry, "title", None) or self.integration_name,
+            manufacturer=self.integration_name,
+            model=config.get(CONF_MODEL),
+        )
 
     async def _async_create_client(self, api_key: str) -> Any:
         """Create the selected provider adapter."""
@@ -617,14 +629,6 @@ class LiveModelSTT(SpeechToTextEntity):
     def _set_detailed_logging(self, enabled: bool) -> None:
         """Set provider package logging verbosity."""
         set_detailed_logging(enabled)
-
-    @property
-    def name(self) -> str:
-        return self._attr_name
-
-    @property
-    def unique_id(self) -> str:
-        return self._attr_unique_id
 
     def _effective_support_barge_in(self) -> bool:
         """Return whether barge-in is both configured and supported by Core."""
@@ -996,7 +1000,9 @@ class LiveModelSTT(SpeechToTextEntity):
 
                     if audio_sent:
                         _LOGGER.debug("[turn=%s] signalling audio stream end", turn_id)
-                        await session.end_audio()
+                        if await session.end_audio() is False:
+                            audio_sent = False
+                            session_manager.complete_conversation(conversation_id)
                 except asyncio.CancelledError:
                     _LOGGER.warning(
                         "[turn=%s] audio sender cancelled (response_started=%s)",
@@ -1028,6 +1034,15 @@ class LiveModelSTT(SpeechToTextEntity):
                 try:
                     _LOGGER.warning("[turn=%s] receive_responses started", turn_id)
                     async for response in session.receive():
+                        if (
+                            response.no_speech
+                            and config.get(CONF_PROVIDER)
+                            in (PROVIDER_QWEN, PROVIDER_QWEN_CN)
+                        ):
+                            session_manager.complete_conversation(conversation_id)
+                            if not first_audio.is_set():
+                                no_speech_detected = True
+                            break
                         if (
                             response.no_speech
                             and not first_audio.is_set()
@@ -1456,6 +1471,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     # timeout. An empty result ends the pipeline run as
                     # "no text recognized", which satellites treat as silence.
                     publish_task.cancel()
+                    if config.get(CONF_PROVIDER) in (PROVIDER_QWEN, PROVIDER_QWEN_CN):
+                        return silent_success()
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if receive_task in done:
                     if not send_task.done():
@@ -1526,6 +1543,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     # The provider may report silence after the microphone
                     # stream already ended; the result is the same.
                     publish_task.cancel()
+                    if config.get(CONF_PROVIDER) in (PROVIDER_QWEN, PROVIDER_QWEN_CN):
+                        return silent_success()
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if first_audio.is_set():
                     await publish_task
@@ -1843,6 +1862,19 @@ class QwenRealtimeSTT(LiveModelSTT):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class QwenChinaSTT(QwenRealtimeSTT):
+    """Stream native PCM audio through the China mainland Qwen endpoint."""
+
+    integration_name = "Qwen China"
+
+    async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
+        return QwenRealtimeClient(
+            async_get_clientsession(self.hass),
+            api_key,
+            url=QWEN_CN_REALTIME_URL,
+        )
 
 
 class NovaBedrockSTT(LiveModelSTT):

@@ -2,8 +2,10 @@
   "domain": "gemini_live",
   "name": "Gemini Live",
   "after_dependencies": ["assist_pipeline"],
+  "categories": ["ai_voice.voice_assistants", "ai_voice.speech"],
   "codeowners": ["@matt123p"],
   "config_flow": true,
+  "connectivity": ["cloud"],
   "documentation": "https://github.com/matt123p/ha-gemini-live",
   "integration_type": "service",
   "iot_class": "cloud_push",
@@ -13,5 +15,5 @@
     "google-genai>=2.25.0",
     "msgpack==1.1.2"
   ],
-  "version": "1.0.14"
+  "version": "1.1.0"
 }

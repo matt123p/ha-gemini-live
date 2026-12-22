@@ -179,6 +179,86 @@
           "llm_hass_api": "Choose the Home Assistant LLM APIs whose tools the live model may use. Select Assist for smart-home control and Memory Management for long-term memory.",
           "transcribe_qwen": "Stream the spoken-response transcript from Qwen into Home Assistant.",
           "transcribe_elevenlabs": "Stream the ElevenLabs agent's response text into Home Assistant. Disabling this gives the lowest reply-audio latency."
+        },
+        "menu_options": {
+          "basic": "Model settings",
+          "budget": "Budget protection"
+        }
+      },
+      "basic": {
+        "title": "Model settings",
+        "description": "Update the provider connection and response settings.",
+        "data": {
+          "aws_access_key_id": "AWS access key ID",
+          "aws_secret_access_key": "AWS secret access key",
+          "aws_session_token": "AWS session token",
+          "aws_region": "AWS region",
+          "transcribe_nova": "Transcribe Amazon Nova",
+          "api_key": "API key",
+          "model": "Live model",
+          "voice": "Voice",
+          "speech_language": "Speech language / region",
+          "use_extended_voices": "Use the extended voice library",
+          "system_instruction": "System instruction",
+          "detailed_logging": "Enable detailed logging",
+          "transcribe_gemini": "Transcribe Gemini",
+          "transcribe_gpt": "Transcribe GPT",
+          "encourage_web_search": "Encourage web search",
+          "search_grounding": "Google Search grounding",
+          "enable_sound_responses": "Sound responses",
+          "follow_up_only_after_question": "Listen for a follow-up only when the model needs more info",
+          "thinking_level": "Thinking level",
+          "support_barge_in": "Support barge-in",
+          "response_timeout": "Response inactivity timeout",
+          "affective_dialog": "Affective dialog",
+          "llm_hass_api": "LLM APIs",
+          "transcribe_qwen": "Transcribe Qwen",
+          "transcribe_elevenlabs": "Transcribe ElevenLabs"
+        },
+        "data_description": {
+          "aws_access_key_id": "Use an IAM identity with permission to invoke the selected Bedrock model. Audio, text, Home Assistant tool schemas, and tool results are sent to Bedrock.",
+          "aws_session_token": "Supply the session token when using temporary AWS credentials.",
+          "aws_region": "Choose a region where the selected Nova Sonic model is available to your AWS account.",
+          "transcribe_nova": "Stream the spoken-response transcript from Amazon Nova Sonic into Home Assistant.",
+          "speech_language": "Choose a locale for spoken replies or select Use Gemini's default to clear it.",
+          "use_extended_voices": "Load Google's extended preset voices for Gemini Live 1 and Gemini 4 Live. Submit to refresh the voice list for the speech language or region above.",
+          "model": "After a model change, the form may refresh once to show only settings supported by that model. For ElevenLabs Agents, this is the LLM the agent uses; any model ID from the ElevenLabs Agents documentation can be entered.",
+          "search_grounding": "Allow Gemini to use Google's built-in Search tool for current and verifiable web information. Search queries may incur additional Gemini API charges.",
+          "enable_sound_responses": "Allow the model to play short beep cues instead of speaking for simple acknowledgements and action results. Disabled by default.",
+          "follow_up_only_after_question": "Return to wake-word mode after each reply unless the model requests a follow-up with keep_listening before Home Assistant receives the continuation decision. This depends on the model following the instruction; a missing or late call ends listening even if the reply asks a question. Disabled by default, preserving existing follow-up behaviour.",
+          "thinking_level": "Minimal is the fast default on Gemini Live 1 and Gemini 4 Live. Low, Medium, and High enable background reasoning and may increase response time. On Gemini 3.8 Live Extended Thinking, Low is the default.",
+          "support_barge_in": "Experimental: keep microphone audio streaming while the live model is speaking so the user can interrupt a response. Requires a full-duplex voice client/satellite that keeps transmitting microphone audio during playback, and may increase realtime audio usage.",
+          "response_timeout": "Seconds without any provider response activity before the live session is discarded. Increase this for slow models or long-running tool calls. This does not change Home Assistant's external-VAD listening timeout.",
+          "affective_dialog": "Let the model pick up on the tone and emotion in your voice and adapt its own speaking style to match, so replies sound more empathetic and natural. Only available on Gemini 2.5 Flash Native Audio Preview (12-2025).",
+          "llm_hass_api": "Choose the Home Assistant LLM APIs whose tools the live model may use. Select Assist for smart-home control and Memory Management for long-term memory.",
+          "transcribe_qwen": "Stream the spoken-response transcript from Qwen into Home Assistant.",
+          "transcribe_elevenlabs": "Stream the ElevenLabs agent's response text into Home Assistant. Disabling this gives the lowest reply-audio latency."
+        }
+      },
+      "budget": {
+        "title": "Budget protection",
+        "description": "Set optional daily/monthly token and cost limits, per-million-token prices in CNY, and the microphone silence threshold. Zero disables a limit. Costs are estimates; provider billing prevails. Missing usage blocks metered limits.",
+        "data": {
+          "floor": "Microphone silence threshold",
+          "price_input_text": "Input text price",
+          "price_input_audio": "Input audio price",
+          "price_output_text": "Output text price",
+          "price_output_audio": "Output audio price",
+          "limit_day_tokens": "Daily token limit",
+          "limit_day_cost": "Daily cost limit",
+          "limit_month_tokens": "Monthly token limit",
+          "limit_month_cost": "Monthly cost limit"
+        },
+        "data_description": {
+          "floor": "Samples quieter than this value are ignored when deciding whether a captured turn contains speech. Raise it in noisy rooms and lower it for quiet speakers. Default 32.",
+          "price_input_text": "Price per million input text tokens in CNY. Enter all four prices to enable cost estimates and cost limits.",
+          "price_input_audio": "Price per million input audio tokens in CNY. Enter all four prices to enable cost estimates and cost limits.",
+          "price_output_text": "Price per million output text tokens in CNY. Enter all four prices to enable cost estimates and cost limits.",
+          "price_output_audio": "Price per million output audio tokens in CNY. Enter all four prices to enable cost estimates and cost limits.",
+          "limit_day_tokens": "Daily token limit. Zero disables the limit.",
+          "limit_day_cost": "Daily estimated cost limit in CNY. Zero disables the limit. Requires all four prices.",
+          "limit_month_tokens": "Monthly token limit. Zero disables the limit.",
+          "limit_month_cost": "Monthly estimated cost limit in CNY. Zero disables the limit. Requires all four prices."
         }
       }
     },
@@ -188,7 +268,84 @@
       "gemini_no_voices": "No extended voices match this speech language. Try another language, clear the field, or turn off the extended voice library.",
       "gemini_invalid_voice": "Choose a voice from the current list.",
       "invalid_auth": "The API key was not accepted.",
-      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details."
+      "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details.",
+      "missing_prices": "Enter all four prices to use a cost limit."
+    }
+  },
+  "entity": {
+    "stt": {
+      "live_stt": {
+        "name": "Speech to text"
+      }
+    },
+    "tts": {
+      "live_tts": {
+        "name": "Text to speech"
+      }
+    },
+    "conversation": {
+      "live_conversation": {
+        "name": "Conversation"
+      }
+    },
+    "sensor": {
+      "tokens": {
+        "name": "Total tokens"
+      },
+      "input": {
+        "name": "Input tokens"
+      },
+      "output": {
+        "name": "Output tokens"
+      },
+      "input_text": {
+        "name": "Input text tokens"
+      },
+      "input_audio": {
+        "name": "Input audio tokens"
+      },
+      "output_text": {
+        "name": "Output text tokens"
+      },
+      "output_audio": {
+        "name": "Output audio tokens"
+      },
+      "cached": {
+        "name": "Cached tokens"
+      },
+      "duration_ms": {
+        "name": "Response duration"
+      },
+      "first_ms": {
+        "name": "First packet latency"
+      },
+      "cost": {
+        "name": "Estimated cost"
+      },
+      "day_requests": {
+        "name": "Responses today"
+      },
+      "day_connections": {
+        "name": "Connections today"
+      },
+      "day_tokens": {
+        "name": "Tokens today"
+      },
+      "day_cost": {
+        "name": "Estimated cost today"
+      },
+      "month_requests": {
+        "name": "Responses this month"
+      },
+      "month_connections": {
+        "name": "Connections this month"
+      },
+      "month_tokens": {
+        "name": "Tokens this month"
+      },
+      "month_cost": {
+        "name": "Estimated cost this month"
+      }
     }
   },
   "issues": {

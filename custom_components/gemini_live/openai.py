@@ -10,6 +10,7 @@ from typing import Any
 
 from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
 
+from .meter import Tracker
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
 from .utils import resample_16k_to_24k
 
@@ -102,7 +103,7 @@ class _OpenAIConnect:
             await self._session.async_close()
 
 
-class OpenAIRealtimeSession:
+class OpenAIRealtimeSession(Tracker):
     """Translate OpenAI client/server events to the neutral contract."""
 
     def __init__(
@@ -187,6 +188,7 @@ class OpenAIRealtimeSession:
             return
 
         await self._send({"type": "input_audio_buffer.commit"})
+        self.begin()
         await self._send({"type": "response.create"})
 
     async def send_text(self, text: str) -> None:
@@ -198,6 +200,7 @@ class OpenAIRealtimeSession:
                 "content": [{"type": "input_text", "text": text}],
             },
         })
+        self.begin()
         await self._send({"type": "response.create"})
 
     async def send_tool_responses(self, responses: list[LiveToolResponse]) -> None:
@@ -210,12 +213,14 @@ class OpenAIRealtimeSession:
                     "output": json.dumps(result.response, separators=(",", ":")),
                 },
             })
+        self.begin()
         await self._send({"type": "response.create"})
 
     async def receive(self) -> AsyncIterator[LiveEvent]:
         interruption_active = False
         while True:
             event = await self._receive_event()
+            self.observe(event)
             event_type = event.get("type")
             if event_type == "error":
                 raise _error_from_event(event)
