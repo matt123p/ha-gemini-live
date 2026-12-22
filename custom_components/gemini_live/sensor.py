@@ -20,7 +20,24 @@ async def async_setup_entry(
     meter = hass.data[DOMAIN][entry.entry_id].get("meter")
     if meter is None:
         return
-    async_add_entities(UsageSensor(meter, key) for key in KEYS)
+    added: set[str] = set()
+
+    @callback
+    def add_measured_entities() -> None:
+        """Create each diagnostic entity only after it has a measured value."""
+        snapshot = meter.snapshot()
+        entities = []
+        for key in KEYS:
+            if key in added or snapshot.get(key) is None:
+                continue
+            added.add(key)
+            entities.append(UsageSensor(meter, key))
+        if entities:
+            async_add_entities(entities)
+
+    add_measured_entities()
+    meter.listeners.add(add_measured_entities)
+    entry.async_on_unload(lambda: meter.listeners.discard(add_measured_entities))
 
     @callback
     def midnight(_now) -> None:

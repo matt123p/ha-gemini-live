@@ -26,8 +26,8 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 - Added usage and cost diagnostics for the QwenCloud, Qwen China, and OpenAI
   providers. Each entry now reports token counts, response timing, request and
-  connection counts, and estimated costs through diagnostic sensors. The
-  options flow gains a Budget protection page for optional daily/monthly token
+  connection counts, and estimated costs through diagnostic sensors that are
+  created lazily as soon as a value has been measured. The options flow gains a Budget protection page for optional daily/monthly token
   and cost limits, per-million-token prices in CNY, and the microphone silence
   threshold; reaching a limit pauses new requests and raises a notification.
 
