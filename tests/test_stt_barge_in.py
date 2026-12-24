@@ -48,7 +48,8 @@ from homeassistant.helpers.issue_registry import DATA_REGISTRY as DATA_ISSUE_REG
 
 AUDIO_A = b"\x01\x00" * 12
 AUDIO_B = b"\x02\x00" * 12
-MIC_CHUNK = b"\x00\x00" * 3200
+MIC_CHUNK = b"\xd0\x07" * 3200  # 16-bit PCM ~2000 (~6.1% RMS, realistic speech)
+SILENT_MIC_CHUNK = b"\x00\x00" * 3200
 EXTRA_MIC_CHUNKS = 2
 
 ENTITY_CLASSES = [GeminiLiveSTT, GPTRealtimeSTT]
@@ -121,7 +122,7 @@ class FakeConfig:
 class FakeIssueRegistry:
     """No-op issue registry so HA never constructs a real one."""
 
-    def async_delete(self, _domain: str, _issue_id: str) -> None:
+    def async_delete(self, _domain: str, _issue_id: str, **_kwargs: Any) -> None:
         return None
 
 

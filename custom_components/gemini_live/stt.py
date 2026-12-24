@@ -1,6 +1,7 @@
 """Shared speech-to-text platform for realtime model providers."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterable, Callable, Mapping
 import datetime
 import logging
@@ -525,6 +526,20 @@ def _validate_tool_results(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+SPEECH_ONSET_RMS_PCT = 1.5
+PRE_ROLL_CHUNKS = 3
+
+
+def _pcm_rms_pct(pcm: bytes) -> float:
+    """Return the RMS amplitude of raw 16-bit signed mono PCM as a percentage of full scale."""
+    num_samples = len(pcm) // 2
+    if num_samples == 0:
+        return 0.0
+    samples = struct.unpack(f"<{num_samples}h", pcm[: num_samples * 2])
+    rms = (sum(s * s for s in samples) / num_samples) ** 0.5
+    return rms / 32767 * 100
+
+
 def _analyse_pcm(pcm: bytes, sample_rate: int = 16000) -> str:
     """Return a one-line diagnostic string for a raw 16-bit signed mono PCM buffer."""
     num_samples = len(pcm) // 2
@@ -937,6 +952,37 @@ class LiveModelSTT(SpeechToTextEntity):
                     diagnostics_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
                     pcm_for_diag: list[bytes] = []
                     chunk_count = 0
+                    speech_detected = False
+                    pre_roll: deque[bytes] = deque(maxlen=PRE_ROLL_CHUNKS)
+
+                    async def _dispatch_chunk(chunk_bytes: bytes) -> None:
+                        nonlocal audio_sent, chunk_count, speech_detected
+                        if diagnostics_enabled:
+                            pcm_for_diag.append(chunk_bytes)
+                        if not speech_detected:
+                            if _pcm_rms_pct(chunk_bytes) < SPEECH_ONSET_RMS_PCT:
+                                pre_roll.append(chunk_bytes)
+                                return
+                            speech_detected = True
+                            while pre_roll:
+                                buffered = pre_roll.popleft()
+                                chunk_count += 1
+                                await session.send_audio(buffered)
+                                audio_sent = True
+                        chunk_count += 1
+                        _LOGGER.debug(
+                            "[turn=%s] Shipping optimized media chunk %d (%d bytes)",
+                            turn_id,
+                            chunk_count,
+                            len(chunk_bytes),
+                        )
+                        _LOGGER.debug(
+                            "[turn=%s] sending audio_pcm_16k chunk_size=%d",
+                            turn_id,
+                            len(chunk_bytes),
+                        )
+                        await session.send_audio(chunk_bytes)
+                        audio_sent = True
 
                     _LOGGER.warning("[turn=%s] send_audio task spawned", turn_id)
 
@@ -955,36 +1001,16 @@ class LiveModelSTT(SpeechToTextEntity):
                         while len(audio_buffer) >= stream_chunk_size:
                             dispatch_chunk = bytes(audio_buffer[:stream_chunk_size])
                             del audio_buffer[:stream_chunk_size]
-
-                            chunk_count += 1
-                            if diagnostics_enabled:
-                                pcm_for_diag.append(dispatch_chunk)
-                            _LOGGER.debug(
-                                "[turn=%s] Shipping optimized media chunk %d (%d bytes)",
-                                turn_id,
-                                chunk_count,
-                                len(dispatch_chunk),
-                            )
-                            _LOGGER.debug(
-                                "[turn=%s] sending audio_pcm_16k chunk_size=%d",
-                                turn_id,
-                                len(dispatch_chunk),
-                            )
-                            await session.send_audio(dispatch_chunk)
-                            audio_sent = True
+                            await _dispatch_chunk(dispatch_chunk)
 
                     if len(audio_buffer) > 0:
-                        chunk_count += 1
                         dispatch_chunk = bytes(audio_buffer)
-                        if diagnostics_enabled:
-                            pcm_for_diag.append(dispatch_chunk)
                         _LOGGER.debug(
                             "[turn=%s] flushing trailing audio chunk size=%d",
                             turn_id,
                             len(dispatch_chunk),
                         )
-                        await session.send_audio(dispatch_chunk)
-                        audio_sent = True
+                        await _dispatch_chunk(dispatch_chunk)
 
                     if diagnostics_enabled and pcm_for_diag:
                         _LOGGER.warning(
@@ -997,6 +1023,12 @@ class LiveModelSTT(SpeechToTextEntity):
                     if audio_sent:
                         _LOGGER.debug("[turn=%s] signalling audio stream end", turn_id)
                         await session.end_audio()
+                    elif diagnostics_enabled:
+                        _LOGGER.warning(
+                            "[turn=%s] Ignoring silent turn (no speech detected above %.1f%% RMS)",
+                            turn_id,
+                            SPEECH_ONSET_RMS_PCT,
+                        )
                 except asyncio.CancelledError:
                     _LOGGER.warning(
                         "[turn=%s] audio sender cancelled (response_started=%s)",

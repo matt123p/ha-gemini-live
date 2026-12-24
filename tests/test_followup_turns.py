@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import aclosing
 
+from homeassistant.components.stt import SpeechResultState
 import pytest
 
 from gemini_live.const import (
@@ -14,6 +15,7 @@ from gemini_live.live import LiveEvent
 from test_stt_barge_in import (
     ENTITY_CLASSES,
     MIC_CHUNK,
+    SILENT_MIC_CHUNK,
     FakeHass,
     MicStream,
     ScriptedClient,
@@ -210,5 +212,50 @@ async def test_slow_real_speech_honours_configured_response_timeout(entity_class
         assert turn is not None
         assert b"".join([chunk async for chunk in turn.audio.async_chunks()]) == LONG_AUDIO
         assert manager.should_continue_conversation("conversation-1")
+    finally:
+        await manager.async_close_all()
+
+
+@pytest.mark.parametrize("entity_class", ENTITY_CLASSES)
+async def test_silent_turn_skips_provider_and_returns_immediately(entity_class) -> None:
+    """A turn containing only silence/ambient noise must not stream to the provider or hang."""
+    entity, manager, _turns = _make_entity(
+        FakeHass(),
+        {"api_key": "k", CONF_SUPPORT_BARGE_IN: False, CONF_RESPONSE_TIMEOUT: 30},
+        entity_class,
+    )
+    session = SilentTurn()
+    _bind_client(entity, ScriptedClient(session))
+    quiet_noise = b"\x04\x01" * 3200  # ~260 (~0.8% RMS, ambient room noise)
+    mic = MicStream()
+    mic.put(SILENT_MIC_CHUNK)
+    mic.put(quiet_noise)
+    mic.close()
+    try:
+        result = await asyncio.wait_for(_run(entity, mic), 1.0)
+        assert result.result == SpeechResultState.SUCCESS
+        assert session.sent_audio == []
+        assert not manager.should_continue_conversation("conversation-1")
+    finally:
+        await manager.async_close_all()
+
+
+@pytest.mark.parametrize("entity_class", ENTITY_CLASSES)
+async def test_leading_silence_flushes_pre_roll_on_speech_onset(entity_class) -> None:
+    """Leading silence is held in a pre-roll buffer and flushed once speech begins."""
+    entity, manager, _turns = _make_entity(
+        FakeHass(),
+        {"api_key": "k", CONF_SUPPORT_BARGE_IN: False, CONF_RESPONSE_TIMEOUT: 0.05},
+        entity_class,
+    )
+    session = SilentTurn()
+    _bind_client(entity, ScriptedClient(session))
+    mic = MicStream()
+    mic.put(SILENT_MIC_CHUNK)
+    mic.put(MIC_CHUNK)
+    mic.close()
+    try:
+        await asyncio.wait_for(_run(entity, mic), 2.0)
+        assert len(session.sent_audio) >= 2
     finally:
         await manager.async_close_all()
