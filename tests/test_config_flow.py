@@ -93,7 +93,7 @@ def test_response_timeout_defaults_and_exposes_range() -> None:
         }
     )
 
-    assert result[CONF_RESPONSE_TIMEOUT] == DEFAULT_RESPONSE_TIMEOUT
+    assert result[CONF_RESPONSE_TIMEOUT] == DEFAULT_RESPONSE_TIMEOUT == 60
     timeout_selector = _validator(schema, CONF_RESPONSE_TIMEOUT)
     assert timeout_selector.config["min"] == 15
     assert timeout_selector.config["max"] == 120

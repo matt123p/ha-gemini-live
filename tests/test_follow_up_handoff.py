@@ -10,6 +10,7 @@ from homeassistant.const import CONF_LLM_HASS_API
 from gemini_live.config_flow import _provider_schema
 from gemini_live.const import (
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    CONF_RESPONSE_TIMEOUT,
     PROVIDER_ELEVENLABS,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
@@ -111,14 +112,15 @@ async def _voice_handoff(
     entity_class, agent_class, transcribe, enabled, names, expected, *, late=False
 ):
     hass = FakeHass()
-    entity, manager, _turns = _make_entity(
+    entity, manager, turns = _make_entity(
         hass, {"api_key": "k", CONF_LLM_HASS_API: []}, entity_class
     )
     entity.entry.options[CONF_FOLLOW_UP_ONLY_AFTER_QUESTION] = enabled
     # A previous question must not keep the next ordinary answer listening.
     manager.request_listen(CONVERSATION_ID)
     session = FollowUpReply(_calls(*names), late=late)
-    _bind_client(entity, ScriptedClient(session))
+    client = ScriptedClient(session)
+    _bind_client(entity, client)
     mic = MicStream()
     mic.put(MIC_CHUNK)
     mic.close()
@@ -146,7 +148,22 @@ async def _voice_handoff(
         agent = agent_class(hass, entity.entry)
         agent.entity_id = "conversation.live_model"
         agent._fire_conversation_entry = lambda *_args: None
-        chat_log = RecordingChatLog()
+        class StreamingChatLog(RecordingChatLog):
+            async def async_add_delta_content_stream(self, entity_id, deltas):
+                async for delta in super().async_add_delta_content_stream(entity_id, deltas):
+                    if enabled and not transcribe and "content" in delta:
+                        # Assist can start playing before the model finishes.
+                        key = delta["content"]
+                        assert len(key) > 60 and "Which lamp?" not in key
+                        audio = turns.take_streaming_audio(key)
+                        assert audio is not None
+                        chunks = audio.async_chunks()
+                        assert await anext(chunks) == AUDIO_A
+                        session.release_gate.set()
+                        assert [chunk async for chunk in chunks] == []
+                    yield delta
+
+        chat_log = StreamingChatLog()
         result = await asyncio.wait_for(
             agent._async_handle_message(
                 SimpleNamespace(
@@ -158,17 +175,10 @@ async def _voice_handoff(
         )
         assert result.continue_conversation is expected
         assert chat_log.content
-        assert [response.name for response in session.tool_responses] == (
-            [] if late else list(names)
-        )
+        assert client.captured_config.transcribe_output is transcribe
+        assert [response.name for response in session.tool_responses] == list(names)
         session.release_gate.set()
         await asyncio.wait_for(run, 2)
-        if late:
-            assert manager.should_continue_conversation(
-                CONVERSATION_ID, only_after_question=True
-            )
-            # HA already received this result; later tool calls cannot alter it.
-            assert not result.continue_conversation
     finally:
         session.release_gate.set()
         run.cancel()
@@ -176,14 +186,18 @@ async def _voice_handoff(
         await manager.async_close_all()
 
 
-async def test_tool_after_voice_handoff_cannot_change_returned_decision():
+@pytest.mark.parametrize(
+    "names,expected",
+    [(("keep_listening",), True), (("keep_listening", "end_conversation"), False)],
+)
+async def test_tool_during_playback_counts_before_returning_decision(names, expected):
     await _voice_handoff(
         GeminiLiveSTT,
         GeminiLiveConversationAgent,
         False,
         True,
-        ("keep_listening",),
-        False,
+        names,
+        expected,
         late=True,
     )
 
@@ -228,6 +242,41 @@ async def test_typed_follow_up_handoff(names, expected):
         )
         assert result.continue_conversation is expected
         assert [response.name for response in session.tool_responses] == list(names)
+    finally:
+        await manager.async_close_all()
+
+
+@pytest.mark.parametrize("active", [False, True])
+async def test_typed_request_uses_configured_inactivity_timeout(active):
+    class SlowReply(FollowUpReply):
+        async def receive(self):
+            if not active:
+                await self.release_gate.wait()
+            for word in ("Still ", "working", "."):
+                await asyncio.sleep(0.06)
+                yield LiveEvent(output_transcript=word, audio=AUDIO_A)
+            yield LiveEvent(turn_complete=True)
+
+    hass = FakeHass()
+    entity, manager, _ = _make_entity(
+        hass, {"api_key": "k", CONF_LLM_HASS_API: []}, GeminiLiveSTT
+    )
+    entity.entry.options[CONF_RESPONSE_TIMEOUT] = 0.15
+    agent = GeminiLiveConversationAgent(hass, entity.entry)
+    client = ScriptedClient(SlowReply())
+    _bind_client(agent, client)
+    try:
+        async with asyncio.timeout(2):
+            result = await agent._async_process_text_live(
+                "question",
+                SimpleNamespace(language="en", as_llm_context=lambda _domain: None),
+                CONVERSATION_ID,
+            )
+        if active:
+            assert result == "Still working."
+        else:
+            assert result is None
+            assert client.close_count == 1
     finally:
         await manager.async_close_all()
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -194,98 +193,102 @@ class TextStream:
             yield chunk
 
 
+TURN_STORE_LIMIT = 20
+HANDOFF_TIMEOUT = 120.0
+
+
+@dataclass(eq=False, slots=True)
+class _Handoff:
+    """One unclaimed pipeline result, identified by instance even for repeated text."""
+
+    key: PipelineTurn | str | TextStream
+    audio: bytes | AudioStream
+
+
 class TurnStore:
-    """Keep pipeline handoffs isolated and correlate them by their text."""
+    """Bound unclaimed results across the conversation and TTS stages."""
 
     def __init__(self) -> None:
-        """Initialize the turn store."""
-        self._voice_turns: deque[PipelineTurn] = deque(maxlen=100)
-        self._audio: deque[tuple[str, bytes | AudioStream]] = deque(maxlen=100)
-        self._streaming_audio: deque[tuple[TextStream, AudioStream]] = deque(maxlen=100)
+        self._pending: dict[_Handoff, asyncio.TimerHandle] = {}
+
+    def _add(self, item: _Handoff) -> None:
+        if len(self._pending) >= TURN_STORE_LIMIT:
+            self._discard(next(iter(self._pending)))
+        self._pending[item] = asyncio.get_running_loop().call_later(
+            HANDOFF_TIMEOUT, self._discard, item
+        )
+
+    def _take(self, item: _Handoff) -> None:
+        """Transfer ownership to the next stage without interrupting playback."""
+        self._pending.pop(item).cancel()
+
+    def _discard(self, item: _Handoff) -> None:
+        self._take(item)
+        if isinstance(item.audio, AudioStream):
+            item.audio.finish()
+        if isinstance(item.key, PipelineTurn) and item.key.assistant_text_stream:
+            item.key.assistant_text_stream.finish()
+
+    def clear(self) -> None:
+        """Release all unclaimed results and timers on unload."""
+        for item in tuple(self._pending):
+            self._discard(item)
 
     def add_voice_turn(self, turn: PipelineTurn) -> None:
-        """Store a voice turn for the conversation stage."""
-        self._discard_stale_voice_audio()
-        self._voice_turns = deque(
-            (
-                existing_turn
-                for existing_turn in self._voice_turns
-                if existing_turn.conversation_id != turn.conversation_id
-            ),
-            maxlen=100,
-        )
-        self._voice_turns.append(turn)
-
-    def _discard_stale_voice_audio(self) -> None:
-        """Discard unconsumed audio left by an earlier voice pipeline turn."""
-        for _text, audio in self._audio:
-            if isinstance(audio, AudioStream):
-                audio.finish()
-        for _text_stream, audio_stream in self._streaming_audio:
-            audio_stream.finish()
-        self._audio = deque(
-            (
-                (text, audio)
-                for text, audio in self._audio
-                if not isinstance(audio, AudioStream)
-            ),
-            maxlen=100,
-        )
-        self._streaming_audio.clear()
+        """Replace an abandoned turn from the same conversation."""
+        for item in tuple(self._pending):
+            if (
+                isinstance(item.key, PipelineTurn)
+                and item.key.conversation_id == turn.conversation_id
+            ):
+                self._discard(item)
+        self._add(_Handoff(turn, turn.audio))
 
     def take_voice_turn(
-        self,
-        conversation_id: str,
-        user_text: str,
+        self, conversation_id: str, user_text: str
     ) -> PipelineTurn | None:
-        """Take the oldest completed voice turn matching the STT transcript."""
-        for index, turn in enumerate(self._voice_turns):
-            if turn.user_text != user_text:
-                continue
-            if turn.conversation_id == conversation_id:
-                del self._voice_turns[index]
+        """Match both conversation and transcript."""
+        for item in self._pending:
+            turn = item.key
+            if (
+                isinstance(turn, PipelineTurn)
+                and turn.conversation_id == conversation_id
+                and turn.user_text == user_text
+            ):
+                self._take(item)
                 return turn
         return None
 
     def add_audio(self, assistant_text: str, audio: bytes | AudioStream) -> None:
         """Store one response's audio for the TTS stage."""
         if audio:
-            self._audio.append((assistant_text, audio))
+            self._add(_Handoff(assistant_text, audio))
 
     def take_audio(self, assistant_text: str) -> bytes | AudioStream | None:
         """Take the oldest audio response matching the TTS message."""
-        for index, (text, audio) in enumerate(self._audio):
-            if text == assistant_text:
-                del self._audio[index]
-                return audio
+        for item in self._pending:
+            if item.key == assistant_text:
+                self._take(item)
+                return item.audio
         return None
 
     def add_streaming_audio(self, text: TextStream, audio: AudioStream) -> None:
         """Store audio waiting for Home Assistant's streaming TTS input."""
-        self._streaming_audio.append((text, audio))
-        _LOGGER.debug(
-            "Queued streaming audio for transcript prefix %r",
-            text.text[:80],
-        )
+        self._add(_Handoff(text, audio))
 
     def take_streaming_audio(self, initial_text: str) -> AudioStream | None:
         """Take streaming audio whose transcript matches the TTS input."""
-        for index, (text_stream, audio_stream) in enumerate(self._streaming_audio):
-            transcript = text_stream.text
+        for item in self._pending:
+            if not isinstance(item.key, TextStream):
+                continue
+            transcript = item.key.text
             if transcript and (
                 transcript.startswith(initial_text)
                 or initial_text.startswith(transcript)
             ):
-                del self._streaming_audio[index]
-                _LOGGER.debug(
-                    "Matched streaming audio for TTS input prefix %r",
-                    initial_text[:80],
-                )
-                return audio_stream
-        _LOGGER.debug(
-            "No streaming audio matched TTS input prefix %r",
-            initial_text[:80],
-        )
+                self._take(item)
+                assert isinstance(item.audio, AudioStream)
+                return item.audio
         return None
 
 

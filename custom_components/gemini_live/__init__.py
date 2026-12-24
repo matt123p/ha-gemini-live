@@ -86,6 +86,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         entry_data = hass.data[DOMAIN][entry.entry_id]
         await entry_data[GEMINI_SESSION_MANAGER_KEY].async_close_all()
+        entry_data[GEMINI_TURN_STORE_KEY].clear()
         if store := entry_data.get(ELEVENLABS_CACHE_STORE_KEY):
             # Write now, so a reload reads the latest tool IDs and no delayed
             # write recreates the file after the entry is removed.

@@ -963,12 +963,15 @@ async def test_unloading_flushes_the_tool_cache(monkeypatch):
             pass
 
     cache = {"tools": {"a": {"id": "tool_1"}}}
+    turns = gemini_live.TurnStore()
+    turns.add_audio("pending", b"audio")
     entry = SimpleNamespace(entry_id="el")
     hass = SimpleNamespace(
         data={
             "gemini_live": {
                 "el": {
                     "session_manager": Manager(),
+                    "turn_store": turns,
                     "elevenlabs_cache": cache,
                     "elevenlabs_cache_store": Store(),
                 }
@@ -977,6 +980,7 @@ async def test_unloading_flushes_the_tool_cache(monkeypatch):
         config_entries=SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True)),
     )
     assert await gemini_live.async_unload_entry(hass, entry)
+    assert turns.take_audio("pending") is None
     assert saved == [cache]
 
 

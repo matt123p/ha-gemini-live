@@ -871,7 +871,7 @@ class LiveModelSTT(SpeechToTextEntity):
         )
         response_audio_stream = AudioStream(
             lambda: session_manager.cancel_conversation(self.hass, conversation_id),
-            pause_before_consumer=not transcribe_output,
+            pause_before_consumer=not (transcribe_output or only_after_question),
         )
         response_audio_resampler = PCM24kTo16kStreamResampler()
         # Barge-in playback and the bundled 16 kHz sound cues need 16 kHz.
@@ -886,6 +886,13 @@ class LiveModelSTT(SpeechToTextEntity):
         # published turn's user_text and the STT transcript so the voice-turn
         # lookup still matches.
         fallback_user_text = f"{self.tts_placeholder} {turn_id}"
+        # Keep the conversation stage open for tool calls until the answer ends.
+        # Without transcription, stream only the existing unique TTS key. Pad
+        # it past Assist's 60-character threshold so playback can start now.
+        handoff_stream = response_text_stream
+        if only_after_question and not transcribe_output:
+            handoff_stream = TextStream()
+            handoff_stream.add_chunk(fallback_user_text.ljust(61))
 
         def silent_success() -> SpeechResult:
             """Finish an unrecognized turn without surfacing an STT error.
@@ -1321,6 +1328,8 @@ class LiveModelSTT(SpeechToTextEntity):
                                     audio_response_chunk_count,
                                 )
                                 response_audio_stream.finish()
+                                if only_after_question and handoff_stream is not None:
+                                    handoff_stream.finish()
                                 continue
                             _LOGGER.warning(
                                 "[turn=%s] turnComplete received; breaking receive loop (audio_chunks=%d text_parts=%d)",
@@ -1395,7 +1404,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         user_text=user_text,
                         assistant_text=tts_message,
                         audio=response_audio_stream,
-                        assistant_text_stream=response_text_stream,
+                        assistant_text_stream=handoff_stream,
                     )
                 )
                 if not result_future.done():
@@ -1547,8 +1556,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     return_exceptions=True,
                 )
                 response_audio_stream.finish()
-                if response_text_stream is not None:
-                    response_text_stream.finish()
+                if handoff_stream is not None:
+                    handoff_stream.finish()
                 _LOGGER.warning(
                     "[turn=%s] session tasks complete send_done=%s receive_done=%s audio_sent=%s replied=%s",
                     turn_id,

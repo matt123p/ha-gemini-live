@@ -10,6 +10,9 @@ from gemini_live.live import LiveConfig
 from gemini_live.runtime import (
     AudioStream,
     LiveSessionManager,
+    PipelineTurn,
+    TextStream,
+    TurnStore,
     active_pipeline_context,
 )
 from homeassistant.components.assist_pipeline.pipeline import (
@@ -17,6 +20,45 @@ from homeassistant.components.assist_pipeline.pipeline import (
     PipelineEventType,
 )
 from homeassistant.core import Context
+
+
+async def test_unclaimed_handoffs_expire_without_another_request(monkeypatch):
+    monkeypatch.setattr("gemini_live.runtime.HANDOFF_TIMEOUT", 0.02)
+    store = TurnStore()
+    audio = AudioStream(max_buffer_bytes=1)
+    await audio.add_chunk(b"a")
+    store.add_voice_turn(PipelineTurn("id", "q", "a", audio))
+    store.add_audio("typed", b"wav")
+    text = TextStream()
+    text.add_chunk("spoken")
+    store.add_streaming_audio(text, AudioStream())
+    # Expiry must wake the blocked producer, even if nobody requests TTS.
+    await asyncio.wait_for(audio.add_chunk(b"b"), 1)
+    assert store.take_voice_turn("id", "q") is None
+    assert store.take_audio("typed") is None
+    assert store.take_streaming_audio("spoken") is None
+    assert [chunk async for chunk in audio.async_chunks()] == [b"a"]
+
+
+async def test_eviction_replacement_and_unload_finish_only_unclaimed_audio(monkeypatch):
+    monkeypatch.setattr("gemini_live.runtime.TURN_STORE_LIMIT", 2)
+    store = TurnStore()
+    first, second, third = AudioStream(), AudioStream(), AudioStream()
+    store.add_voice_turn(PipelineTurn("id", "q", "a", first))
+    store.add_voice_turn(PipelineTurn("id", "q", "a", second))
+    store.add_audio("typed", b"wav")
+    store.add_audio("other", third)
+    assert store.take_voice_turn("id", "q") is None
+    assert store.take_audio("other") is third
+    pending = AudioStream()
+    store.add_audio("abandoned", pending)
+    store.clear()
+    async with asyncio.timeout(1):
+        for stream in (first, second, pending):
+            assert [chunk async for chunk in stream.async_chunks()] == []
+        await third.add_chunk(b"playing")
+        third.finish()
+        assert [chunk async for chunk in third.async_chunks()] == [b"playing"]
 
 
 def _make_config(**overrides) -> LiveConfig:

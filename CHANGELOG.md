@@ -4,6 +4,22 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+### Follow-up listening, timeouts and memory use
+
+Thanks to [@imalleyesandears](https://github.com/imalleyesandears) for
+identifying the issues behind these three fixes and sharing their testing
+in [PR #27](https://github.com/matt123p/ha-gemini-live/pull/27).
+
+- Conditional follow-ups now count `keep_listening` calls made during a
+  spoken reply, even when response transcription is off.
+- Typed and voice requests now share the configured response inactivity
+  timeout. The default is 60 seconds. Saved settings are preserved.
+- Unclaimed conversation and TTS results expire after two minutes, even
+  when no new request arrives. Each integration entry keeps at most 20
+  pending results.
+
+### Other changes
+
 - Strengthened the prompt and `keep_listening` tool description for conditional
   follow-ups. The assistant is now instructed to clarify ambiguous requests
   and call `keep_listening` before speaking whenever it expects a reply.

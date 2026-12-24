@@ -69,9 +69,9 @@ async def _run(entity, mic, transcribe: bool = False):
 
 async def _wait_for_turn(turns, timeout: float = 2.0):
     async with asyncio.timeout(timeout):
-        while not turns._voice_turns:
+        while (turn := turns.take_voice_turn("conversation-1", "question")) is None:
             await asyncio.sleep(0.01)
-    return turns.take_voice_turn("conversation-1", "question")
+    return turn
 
 
 @pytest.mark.parametrize("entity_class", ENTITY_CLASSES)

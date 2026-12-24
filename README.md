@@ -375,17 +375,16 @@ upgrade to the latest version.
 | Thinking level | Gemini Live 1 and Gemini 4 Live offer **Minimal** (the fast default), **Low**, **Medium**, and **High**. For Gemini 3.8, select **Gemini 3.8 Live Extended Thinking** to use **Low** (default), **Medium**, or **High**. Higher levels may increase latency and cost. |
 | Encourage web search | OpenAI only. Encourages the model to use an exposed search-like Assist tool. This is a prompt hint, not Gemini Search grounding. Disabled by default. |
 | Support barge-in | Experimental: keeps microphone audio streaming while the live model is speaking so the user can interrupt a response. Requires the Home Assistant Core interrupt path and a compatible full-duplex voice client or satellite. Disabled by default. |
-| Response inactivity timeout | Closes and discards a live provider session after 15–120 seconds without response activity. Defaults to 30 seconds. This does not change Home Assistant's external-VAD listening timeout. |
+| Response inactivity timeout | Closes and discards a live provider session after 15–120 seconds without response activity for voice or typed requests. Defaults to 60 seconds. Existing saved values are preserved. This does not change Home Assistant's external-VAD listening timeout. |
 
 With **Listen for a follow-up only when the model needs more info** enabled,
 "Turn off the lamp" normally ends the exchange, while "Which lamp?" keeps
-listening if the model requests it. This is a model-directed preference: the
-integration instructs the model to call `keep_listening` before speaking a
-question. If it omits the call, or calls after Home Assistant has received the
-continuation decision, the satellite returns to wake-word mode even if the
-reply asks a question. In particular, with response transcription disabled,
-that decision can be handed over as soon as response audio starts streaming.
-The setting reduces unwanted follow-up windows; it does not filter background
+listening if the model requests it. The integration asks the model to call
+`keep_listening` before speaking a question and also accepts calls made
+while the reply is streaming. Playback can start before the decision, even
+with response transcription disabled. If the model omits the call or ends
+the conversation, the satellite returns to wake-word mode.
+The setting reduces unwanted follow-up windows. It does not filter background
 noise while the microphone is open. PersonaPlex does not offer this setting.
 
 For most assistants, choose **Gemini 3.8 Live**: it is optimized for immediate,
