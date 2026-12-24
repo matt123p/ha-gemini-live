@@ -14,9 +14,10 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.gemini_live.const import (
     CONF_SUPPORT_BARGE_IN,
     DOMAIN,
+    GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
 )
-from custom_components.gemini_live.runtime import AudioStream, TurnStore
+from custom_components.gemini_live.runtime import AudioStream, LiveSessionManager, TurnStore
 from custom_components.gemini_live.tts import GeminiLiveTTS
 from custom_components.gemini_live.utils import pcm_to_wav, streaming_wav_header
 
@@ -227,3 +228,227 @@ async def test_closing_tts_cancels_live_audio_and_message_drain() -> None:
     cancelled.assert_called_once()
     audio.interrupt()
     request.on_audio_interrupt.assert_not_called()
+
+
+class _FakeAnnounceSession:
+    is_open = True
+
+    def __init__(self, events, sent):
+        self._events = events
+        self._sent = sent
+
+    async def send_text(self, text):
+        self._sent.append(text)
+
+    async def receive(self):
+        for event in self._events:
+            yield event
+
+
+class _FakeAnnounceClient:
+    def __init__(self, events, fail=False):
+        self.events = events
+        self.fail = fail
+        self.sent: list[str] = []
+        self.configs = []
+        self.closed = 0
+
+    def connect(self, config):
+        self.configs.append(config)
+        client = self
+
+        class _Ctx:
+            async def __aenter__(self):
+                if client.fail:
+                    raise RuntimeError("boom")
+                return _FakeAnnounceSession(client.events, client.sent)
+
+            async def __aexit__(self, *exc):
+                client.closed += 1
+                return False
+
+        return _Ctx()
+
+
+def _announce_tts(monkeypatch, client, *, barge_in=False, options=None, meter=None):
+    entity = _make_tts(barge_in=barge_in, audio=AudioStream())
+    entity.entry.options.update(options or {})
+    entry_data = entity.hass.data[DOMAIN][entity.entry.entry_id]
+    entry_data[GEMINI_TURN_STORE_KEY] = TurnStore()
+    entry_data[GEMINI_SESSION_MANAGER_KEY] = LiveSessionManager(meter)
+
+    async def create(_api_key):
+        return client
+
+    monkeypatch.setattr(entity, "_async_create_client", create)
+    monkeypatch.setattr(
+        "custom_components.gemini_live.tts.TTSAudioResponse", _InterruptResponse
+    )
+    return entity
+
+
+async def _text_gen(text):
+    yield text
+
+
+@pytest.mark.asyncio
+async def test_announcement_text_is_read_aloud_in_the_configured_voice(monkeypatch):
+    """Text without a live turn (an announcement) is spoken, not silent."""
+    from custom_components.gemini_live.live import LiveEvent
+
+    pcm = b"\x10\x00" * 2400
+    client = _FakeAnnounceClient(
+        [LiveEvent(audio=pcm), LiveEvent(audio=pcm), LiveEvent(turn_complete=True)]
+    )
+    entity = _announce_tts(
+        monkeypatch, client, options={"voice": "en-gb-advisor-8", "model": "gemini-live-1"}
+    )
+    response = await entity.async_stream_tts_audio(
+        SimpleNamespace(message_gen=_text_gen("Dinner is ready"), options={})
+    )
+    chunks = [chunk async for chunk in response.data_gen]
+
+    assert client.sent == ["Dinner is ready"]
+    assert client.configs[0].voice == "en-gb-advisor-8"
+    assert client.configs[0].model == "gemini-live-1"
+    assert not client.configs[0].tools
+    assert chunks[0] == streaming_wav_header(24000)
+    assert b"".join(chunks[1:]) == pcm * 2
+
+
+@pytest.mark.asyncio
+async def test_announcement_audio_is_resampled_for_barge_in(monkeypatch):
+    """Barge-in playback is 16 kHz, so synthesized 24 kHz speech is converted."""
+    from custom_components.gemini_live.live import LiveEvent
+
+    client = _FakeAnnounceClient(
+        [LiveEvent(audio=b"\x10\x00" * 2400), LiveEvent(turn_complete=True)]
+    )
+    entity = _announce_tts(monkeypatch, client, barge_in=True)
+    response = await entity.async_stream_tts_audio(
+        SimpleNamespace(message_gen=_text_gen("Hello"), options={})
+    )
+    chunks = [chunk async for chunk in response.data_gen]
+    assert chunks[0] == streaming_wav_header(16000)
+    assert abs(len(b"".join(chunks[1:])) - 3200) <= 8
+
+
+@pytest.mark.asyncio
+async def test_placeholder_without_audio_stays_silent(monkeypatch):
+    """A live turn whose audio is missing must not be read out as text."""
+    client = _FakeAnnounceClient([])
+    entity = _announce_tts(monkeypatch, client)
+    response = await entity.async_stream_tts_audio(
+        SimpleNamespace(message_gen=_text_gen("-- gemini live -- abc123"), options={})
+    )
+    chunks = [chunk async for chunk in response.data_gen]
+    assert client.sent == []
+    assert chunks == [entity._get_dummy_wav()]
+
+
+@pytest.mark.asyncio
+async def test_announcement_failure_falls_back_to_silence(monkeypatch):
+    """A provider error never breaks the pipeline."""
+    client = _FakeAnnounceClient([], fail=True)
+    entity = _announce_tts(monkeypatch, client)
+    extension, data = await entity.async_get_tts_audio("Hello", "en")
+    assert extension == "wav"
+    assert data == entity._get_dummy_wav()
+
+
+@pytest.mark.asyncio
+async def test_announcement_non_streaming_returns_wav(monkeypatch):
+    """The buffered TTS path returns the spoken announcement as one WAV."""
+    from custom_components.gemini_live.live import LiveEvent
+
+    pcm = b"\x10\x00" * 2400
+    client = _FakeAnnounceClient([LiveEvent(audio=pcm), LiveEvent(turn_complete=True)])
+    entity = _announce_tts(monkeypatch, client)
+    extension, data = await entity.async_get_tts_audio("Hello", "en")
+    assert extension == "wav"
+    with wave.open(io.BytesIO(data), "rb") as wav:
+        assert wav.getframerate() == 24000
+        assert wav.readframes(wav.getnframes()) == pcm
+
+
+def _usage_meter(monkeypatch, **limits):
+    from custom_components.gemini_live import meter
+
+    monkeypatch.setattr(meter, "persistent_notification", Mock())
+    entry = SimpleNamespace(
+        entry_id="test-entry",
+        title="Kitchen",
+        data={},
+        options={meter.USAGE_OPTIONS: limits},
+    )
+    hass = SimpleNamespace(config=SimpleNamespace(currency="GBP"), data={})
+    return meter.UsageMeter(hass, entry, Mock(), {})
+
+
+@pytest.mark.asyncio
+async def test_announcements_count_towards_usage_and_respect_budgets(monkeypatch):
+    """An announcement is one metered request; over budget it is silent."""
+    from custom_components.gemini_live.live import LiveEvent
+
+    pcm = b"\x10\x00" * 2400
+    client = _FakeAnnounceClient(
+        [LiveEvent(usage={"tokens": 42}), LiveEvent(audio=pcm), LiveEvent(turn_complete=True)]
+    )
+    usage = _usage_meter(monkeypatch, limit_day_requests=1)
+    entity = _announce_tts(monkeypatch, client, meter=usage)
+
+    async def speak():
+        response = await entity.async_stream_tts_audio(
+            SimpleNamespace(message_gen=_text_gen("Dinner is ready"), options={})
+        )
+        return b"".join([chunk async for chunk in response.data_gen])
+
+    assert await speak() == streaming_wav_header(24000) + pcm
+    values = usage.snapshot()
+    assert values["day_requests"] == values["day_connections"] == 1
+    assert values["day_tokens"] == 42
+
+    # The limit is used up: no connection is opened and silence is played.
+    assert await speak() == streaming_wav_header(24000) + b"\x00" * 48000
+    assert len(client.configs) == 1
+    assert usage.snapshot()["day_requests"] == 1
+
+    manager = entity.hass.data[DOMAIN]["test-entry"][GEMINI_SESSION_MANAGER_KEY]
+    assert not manager._connections
+    assert not manager._completed_conversations
+    assert not manager._sessions_to_retire
+    assert not manager._active_turn_tasks
+
+
+@pytest.mark.asyncio
+async def test_stopping_an_announcement_closes_its_session(monkeypatch):
+    """Playback stopped early must not leave the connection open."""
+    from custom_components.gemini_live.live import LiveEvent
+
+    client = _FakeAnnounceClient([LiveEvent(audio=b"\x10\x00" * 2400)] * 3)
+    entity = _announce_tts(monkeypatch, client)
+    response = await entity.async_stream_tts_audio(
+        SimpleNamespace(message_gen=_text_gen("Dinner is ready"), options={})
+    )
+    await anext(response.data_gen)
+    await anext(response.data_gen)
+    await response.data_gen.aclose()
+
+    manager = entity.hass.data[DOMAIN]["test-entry"][GEMINI_SESSION_MANAGER_KEY]
+    assert client.closed == 1
+    assert not manager._connections
+    assert not manager._sessions_to_retire
+
+
+def test_other_providers_keep_the_silent_fallback():
+    """Only the Gemini provider can read arbitrary text."""
+    from custom_components.gemini_live.tts import (
+        ElevenLabsAgentsTTS,
+        GPTRealtimeTTS,
+        NovaBedrockTTS,
+        QwenRealtimeTTS,
+    )
+
+    assert GeminiLiveTTS.can_synthesize_text
+    for cls in (GPTRealtimeTTS, QwenRealtimeTTS, NovaBedrockTTS, ElevenLabsAgentsTTS):
+        assert not cls.can_synthesize_text
