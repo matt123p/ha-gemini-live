@@ -49,6 +49,7 @@ from .const import (
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
+    CONF_SPEECH_ONSET_RMS_PCT,
     CONF_SEARCH_GROUNDING,
     CONF_SYSTEM_INSTRUCTION,
     CONF_SUPPORT_BARGE_IN,
@@ -61,6 +62,7 @@ from .const import (
     CONF_USE_EXTENDED_VOICES,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_RESPONSE_TIMEOUT,
+    DEFAULT_SPEECH_ONSET_RMS_PCT,
     DEFAULT_SUPPORT_BARGE_IN,
     DEFAULT_THINKING_LEVEL,
     DEFAULT_TRANSCRIBE_GEMINI,
@@ -526,8 +528,8 @@ def _validate_tool_results(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
-SPEECH_ONSET_RMS_PCT = 1.5
 PRE_ROLL_CHUNKS = 3
+SPEECH_ONSET_CONSECUTIVE_CHUNKS = 2
 
 
 def _pcm_rms_pct(pcm: bytes) -> float:
@@ -952,15 +954,26 @@ class LiveModelSTT(SpeechToTextEntity):
                     diagnostics_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
                     pcm_for_diag: list[bytes] = []
                     chunk_count = 0
-                    speech_detected = False
+                    speech_onset_rms_pct = float(
+                        config.get(
+                            CONF_SPEECH_ONSET_RMS_PCT, DEFAULT_SPEECH_ONSET_RMS_PCT
+                        )
+                    )
+                    speech_detected = speech_onset_rms_pct <= 0
+                    consecutive_speech_chunks = 0
                     pre_roll: deque[bytes] = deque(maxlen=PRE_ROLL_CHUNKS)
 
                     async def _dispatch_chunk(chunk_bytes: bytes) -> None:
-                        nonlocal audio_sent, chunk_count, speech_detected
+                        nonlocal audio_sent, chunk_count, speech_detected, consecutive_speech_chunks
                         if diagnostics_enabled:
                             pcm_for_diag.append(chunk_bytes)
                         if not speech_detected:
-                            if _pcm_rms_pct(chunk_bytes) < SPEECH_ONSET_RMS_PCT:
+                            if _pcm_rms_pct(chunk_bytes) < speech_onset_rms_pct:
+                                consecutive_speech_chunks = 0
+                                pre_roll.append(chunk_bytes)
+                                return
+                            consecutive_speech_chunks += 1
+                            if consecutive_speech_chunks < SPEECH_ONSET_CONSECUTIVE_CHUNKS:
                                 pre_roll.append(chunk_bytes)
                                 return
                             speech_detected = True
@@ -1027,7 +1040,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         _LOGGER.warning(
                             "[turn=%s] Ignoring silent turn (no speech detected above %.1f%% RMS)",
                             turn_id,
-                            SPEECH_ONSET_RMS_PCT,
+                            speech_onset_rms_pct,
                         )
                 except asyncio.CancelledError:
                     _LOGGER.warning(

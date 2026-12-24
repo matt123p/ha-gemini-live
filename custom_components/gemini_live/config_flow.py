@@ -31,6 +31,7 @@ from .const import (
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
+    CONF_SPEECH_ONSET_RMS_PCT,
     CONF_SEARCH_GROUNDING,
     CONF_SPEECH_LANGUAGE,
     CONF_SUPPORT_BARGE_IN,
@@ -47,6 +48,7 @@ from .const import (
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
     DEFAULT_MODEL,
     DEFAULT_RESPONSE_TIMEOUT,
+    DEFAULT_SPEECH_ONSET_RMS_PCT,
     DEFAULT_SEARCH_GROUNDING,
     DEFAULT_SUPPORT_BARGE_IN,
     DEFAULT_THINKING_LEVEL,
@@ -71,7 +73,9 @@ from .const import (
     PERSONAPLEX_DEFAULT_MODEL,
     PERSONAPLEX_DEFAULT_VOICE,
     MAX_RESPONSE_TIMEOUT,
+    MAX_SPEECH_ONSET_RMS_PCT,
     MIN_RESPONSE_TIMEOUT,
+    MIN_SPEECH_ONSET_RMS_PCT,
     PROVIDER_QWEN,
     PROVIDER_ELEVENLABS,
     CONF_TRANSCRIBE_ELEVENLABS,
@@ -445,6 +449,20 @@ def _provider_schema(
                 step=1,
                 mode=selector.NumberSelectorMode.BOX,
                 unit_of_measurement="seconds",
+            )
+        ),
+        vol.Optional(
+            CONF_SPEECH_ONSET_RMS_PCT,
+            default=current.get(
+                CONF_SPEECH_ONSET_RMS_PCT, DEFAULT_SPEECH_ONSET_RMS_PCT
+            ),
+        ): selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=MIN_SPEECH_ONSET_RMS_PCT,
+                max=MAX_SPEECH_ONSET_RMS_PCT,
+                step=0.1,
+                mode=selector.NumberSelectorMode.BOX,
+                unit_of_measurement="%",
             )
         ),
     }
