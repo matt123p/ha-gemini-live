@@ -39,6 +39,7 @@ PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
 PROVIDER_PERSONAPLEX = "personaplex"
 PROVIDER_QWEN = "qwen"
+PROVIDER_QWEN_CN = "qwen_cn"
 PROVIDER_NOVA = "nova"
 CONF_AWS_REGION = "aws_region"
 CONF_AWS_ACCESS_KEY_ID = "aws_access_key_id"
@@ -72,7 +73,10 @@ NOVA_SUPPORTED_LANGUAGES = [
     "de", "de-DE", "es", "es-US", "pt", "pt-BR", "hi", "hi-IN",
 ]
 CONF_TRANSCRIBE_QWEN = "transcribe_qwen"
+# International QwenCloud Omni Realtime endpoint.
 QWEN_REALTIME_URL = "wss://maas.qwencloudapi.com/api-ws/v1/realtime"
+# China mainland Qwen Omni Realtime endpoint (Alibaba Cloud, Beijing region).
+QWEN_CN_REALTIME_URL = "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime"
 QWEN_DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 QWEN_AVAILABLE_MODELS = [
     QWEN_DEFAULT_MODEL,
@@ -112,6 +116,22 @@ ELEVENLABS_SUPPORTED_LANGUAGES = [
     "hi", "hr", "hu", "id", "it", "ja", "ko", "ms", "nl", "no", "pl", "pt",
     "ro", "ru", "sk", "sv", "ta", "tr", "uk", "vi", "zh",
 ]
+
+
+CONF_FLOOR = "floor"
+DEFAULT_SILENCE_FLOOR = 32
+# Providers whose realtime responses report per-response usage, so usage and
+# cost metering (budget protection) is available for them.
+METER_PROVIDERS = (PROVIDER_QWEN, PROVIDER_QWEN_CN, PROVIDER_OPENAI)
+PROVIDER_NAMES = {
+    PROVIDER_GEMINI: "Gemini Live",
+    PROVIDER_OPENAI: "GPT Realtime",
+    PROVIDER_QWEN: "Qwen Realtime",
+    PROVIDER_QWEN_CN: "Qwen China",
+    PROVIDER_NOVA: "Amazon Nova Sonic",
+    PROVIDER_ELEVENLABS: "ElevenLabs Agents",
+    PROVIDER_PERSONAPLEX: "PersonaPlex",
+}
 
 
 def qwen_supports_tools(model: str | None) -> bool:

@@ -12,6 +12,7 @@ from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import chat_session, llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.intent import IntentResponse
 
@@ -56,6 +57,7 @@ from .const import (
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_TRANSCRIBE_ELEVENLABS,
@@ -64,6 +66,7 @@ from .const import (
     ELEVENLABS_SUPPORTED_LANGUAGES,
     ELEVENLABS_SYSTEM_INSTRUCTION,
     CONF_TRANSCRIBE_QWEN,
+    QWEN_CN_REALTIME_URL,
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
@@ -104,6 +107,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeConversationAgent,
         PROVIDER_QWEN: QwenRealtimeConversationAgent,
+        PROVIDER_QWEN_CN: QwenChinaConversationAgent,
         PROVIDER_NOVA: NovaBedrockConversationAgent,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsConversationAgent,
     }.get(provider, GeminiLiveConversationAgent)
@@ -115,6 +119,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
     _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
     _attr_supports_streaming = True
+    _attr_has_entity_name = True
+    _attr_translation_key = "live_conversation"
     integration_domain = DOMAIN
     integration_name = "Live Model"
     conversation_event = "live_model_conversation_entry"
@@ -133,8 +139,14 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         """Initialize the agent."""
         self.hass = hass
         self.entry = entry
-        self._name = self.integration_name
-        self._unique_id = f"{entry.entry_id}_conversation"
+        config = {**entry.data, **entry.options}
+        self._attr_unique_id = f"{entry.entry_id}_conversation"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=getattr(entry, "title", None) or self.integration_name,
+            manufacturer=self.integration_name,
+            model=config.get(CONF_MODEL),
+        )
 
     async def _async_create_client(self, api_key: str) -> Any:
         """Create the selected provider adapter."""
@@ -145,16 +157,6 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         if assistant_text == self.tts_placeholder:
             return f"{self.tts_placeholder} {uuid4().hex[:8]}"
         return assistant_text
-
-    @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._name
-
-    @property
-    def unique_id(self) -> str:
-        """Return a unique ID."""
-        return self._unique_id
 
     @property
     def supported_features(self) -> conversation.ConversationEntityFeature:
@@ -708,6 +710,21 @@ class QwenRealtimeConversationAgent(LiveModelConversationAgent):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class QwenChinaConversationAgent(QwenRealtimeConversationAgent):
+    """Handle typed and voice-pipeline turns through China's Qwen endpoint."""
+
+    integration_name = "Qwen China"
+    conversation_event = "qwen_china_conversation_entry"
+    error_response = "Sorry, I could not get a response from Qwen China."
+
+    async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
+        return QwenRealtimeClient(
+            async_get_clientsession(self.hass),
+            api_key,
+            url=QWEN_CN_REALTIME_URL,
+        )
 
 
 class NovaBedrockConversationAgent(LiveModelConversationAgent):

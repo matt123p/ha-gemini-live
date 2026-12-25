@@ -1,0 +1,365 @@
+{
+  "title": "Gemini Live",
+  "config": {
+    "step": {
+      "user": {
+        "title": "选择实时语音模型提供方",
+        "description": "选择 Home Assistant 语音管线要使用的服务。",
+        "data": {
+          "provider": "提供方"
+        }
+      },
+      "provider": {
+        "title": "连接到 {provider}",
+        "description": "输入提供方的凭据，并选择实时模型的响应方式。",
+        "data": {
+          "aws_access_key_id": "AWS 访问密钥 ID",
+          "aws_secret_access_key": "AWS 秘密访问密钥",
+          "aws_session_token": "AWS 会话令牌",
+          "aws_region": "AWS 区域",
+          "transcribe_nova": "转录 Amazon Nova",
+          "api_key": "API 密钥",
+          "model": "实时模型",
+          "voice": "音色",
+          "speech_language": "语音语言 / 地区",
+          "use_extended_voices": "使用扩展音色库",
+          "system_instruction": "系统提示词",
+          "detailed_logging": "启用详细日志",
+          "transcribe_gemini": "转录 Gemini",
+          "transcribe_gpt": "转录 GPT",
+          "encourage_web_search": "鼓励联网搜索",
+          "search_grounding": "Google 搜索接地",
+          "enable_sound_responses": "提示音回复",
+          "follow_up_only_after_question": "仅当模型需要更多信息时才聆听追问",
+          "thinking_level": "思考级别",
+          "support_barge_in": "允许打断（插话）",
+          "response_timeout": "响应无活动超时",
+          "affective_dialog": "情感对话",
+          "llm_hass_api": "LLM API",
+          "transcribe_qwen": "转录 Qwen",
+          "transcribe_elevenlabs": "转录 ElevenLabs"
+        },
+        "data_description": {
+          "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
+          "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
+          "aws_region": "请选择您的 AWS 账户可访问所选 Nova Sonic 模型的区域。",
+          "transcribe_nova": "将 Amazon Nova Sonic 的语音回复转录流式传入 Home Assistant。",
+          "speech_language": "为语音回复选择语言或地区，或选择“使用 Gemini 默认值”来清除。",
+          "use_extended_voices": "为 Gemini Live 1 和 Gemini 4 Live 加载 Google 的扩展预置音色。提交后会按上面的语音语言或地区刷新音色列表。",
+          "api_key": "音频、文字、Home Assistant 工具架构和工具结果都会发送到所选的提供方。",
+          "model": "用于语音和文字对话的实时音频模型。更换模型后，表单可能会刷新一次，只显示该模型支持的设置。对于 ElevenLabs Agents，这是代理使用的 LLM，可输入 ElevenLabs Agents 文档中的任意模型 ID。",
+          "voice": "用于语音回复的内置音色。对于 ElevenLabs Agents，会在 API 密钥校验通过后列出您账户中的音色。",
+          "system_instruction": "可选的自定义性格与行为。Home Assistant 的 Assist 工具说明会自动附加在后面。",
+          "detailed_logging": "将对话转录、模型详情和工具调用写入 Home Assistant 日志。仅在排查问题时启用。",
+          "transcribe_gemini": "将 Gemini 的语音回复转录流式传入 Home Assistant。关闭此项可获得最低的回复音频延迟。",
+          "transcribe_gpt": "将 GPT 的语音回复转录流式传入 Home Assistant。关闭此项可获得最低的回复音频延迟。",
+          "encourage_web_search": "让模型在需要最新或明确要求联网的信息时，使用已暴露的搜索类 Assist 工具。",
+          "search_grounding": "允许 Gemini 使用 Google 内置的搜索工具获取最新、可核实的网络信息。搜索查询可能产生额外的 Gemini API 费用。",
+          "enable_sound_responses": "对于简单的确认和操作结果，允许模型播放简短的提示音而不是语音。默认关闭。",
+          "follow_up_only_after_question": "除非模型在回复前或回复期间调用 keep_listening，否则返回唤醒词模式。如果模型提出问题但没有调用该工具，聆听会结束。默认关闭。",
+          "thinking_level": "Minimal 是 Gemini Live 1 和 Gemini 4 Live 的快速默认值。Low、Medium、High 会启用后台推理，可能增加响应时间。在 Gemini 3.8 Live Extended Thinking 上，Low 是默认值。",
+          "support_barge_in": "实验性功能：在实时模型说话时继续传输麦克风音频，让用户可以打断回复。需要支持全双工、播放期间持续传输麦克风音频的语音客户端/卫星设备，并可能增加实时音频用量。",
+          "response_timeout": "没有任何提供方响应活动的秒数，超过后实时会话会被丢弃。模型较慢或工具调用耗时较长时可调大。不会改变 Home Assistant 的外部 VAD 聆听超时。",
+          "affective_dialog": "让模型察觉您语音中的语气和情绪，并相应调整自己的说话风格，使回复更有同理心、更自然。仅适用于 Gemini 2.5 Flash Native Audio Preview (12-2025)。",
+          "llm_hass_api": "选择实时模型可以调用其工具的 Home Assistant LLM API。选择 Assist 可控制智能家居，选择 Memory Management 可使用长期记忆。",
+          "transcribe_qwen": "将 Qwen 的语音回复转录流式传入 Home Assistant。",
+          "transcribe_elevenlabs": "将 ElevenLabs 代理的回复文字流式传入 Home Assistant。关闭此项可获得最低的回复音频延迟。"
+        }
+      },
+      "reconfigure": {
+        "title": "重新配置实时模型",
+        "description": "更新提供方连接与响应设置。",
+        "data": {
+          "aws_access_key_id": "AWS 访问密钥 ID",
+          "aws_secret_access_key": "AWS 秘密访问密钥",
+          "aws_session_token": "AWS 会话令牌",
+          "aws_region": "AWS 区域",
+          "transcribe_nova": "转录 Amazon Nova",
+          "api_key": "API 密钥",
+          "model": "实时模型",
+          "voice": "音色",
+          "speech_language": "语音语言 / 地区",
+          "use_extended_voices": "使用扩展音色库",
+          "system_instruction": "系统提示词",
+          "detailed_logging": "启用详细日志",
+          "transcribe_gemini": "转录 Gemini",
+          "transcribe_gpt": "转录 GPT",
+          "encourage_web_search": "鼓励联网搜索",
+          "search_grounding": "Google 搜索接地",
+          "enable_sound_responses": "提示音回复",
+          "follow_up_only_after_question": "仅当模型需要更多信息时才聆听追问",
+          "thinking_level": "思考级别",
+          "support_barge_in": "允许打断（插话）",
+          "response_timeout": "响应无活动超时",
+          "affective_dialog": "情感对话",
+          "llm_hass_api": "LLM API",
+          "transcribe_qwen": "转录 Qwen",
+          "transcribe_elevenlabs": "转录 ElevenLabs"
+        },
+        "data_description": {
+          "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
+          "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
+          "aws_region": "请选择您的 AWS 账户可访问所选 Nova Sonic 模型的区域。",
+          "transcribe_nova": "将 Amazon Nova Sonic 的语音回复转录流式传入 Home Assistant。",
+          "speech_language": "为语音回复选择语言或地区，或选择“使用 Gemini 默认值”来清除。",
+          "use_extended_voices": "为 Gemini Live 1 和 Gemini 4 Live 加载 Google 的扩展预置音色。提交后会按上面的语音语言或地区刷新音色列表。",
+          "model": "更换模型后，表单可能会刷新一次，只显示该模型支持的设置。对于 ElevenLabs Agents，这是代理使用的 LLM，可输入 ElevenLabs Agents 文档中的任意模型 ID。",
+          "search_grounding": "允许 Gemini 使用 Google 内置的搜索工具获取最新、可核实的网络信息。搜索查询可能产生额外的 Gemini API 费用。",
+          "enable_sound_responses": "对于简单的确认和操作结果，允许模型播放简短的提示音而不是语音。默认关闭。",
+          "follow_up_only_after_question": "除非模型在回复前或回复期间调用 keep_listening，否则返回唤醒词模式。如果模型提出问题但没有调用该工具，聆听会结束。默认关闭。",
+          "thinking_level": "Minimal 是 Gemini Live 1 和 Gemini 4 Live 的快速默认值。Low、Medium、High 会启用后台推理，可能增加响应时间。在 Gemini 3.8 Live Extended Thinking 上，Low 是默认值。",
+          "support_barge_in": "实验性功能：在实时模型说话时继续传输麦克风音频，让用户可以打断回复。需要支持全双工、播放期间持续传输麦克风音频的语音客户端/卫星设备，并可能增加实时音频用量。",
+          "response_timeout": "没有任何提供方响应活动的秒数，超过后实时会话会被丢弃。模型较慢或工具调用耗时较长时可调大。不会改变 Home Assistant 的外部 VAD 聆听超时。",
+          "affective_dialog": "让模型察觉您语音中的语气和情绪，并相应调整自己的说话风格，使回复更有同理心、更自然。仅适用于 Gemini 2.5 Flash Native Audio Preview (12-2025)。",
+          "llm_hass_api": "选择实时模型可以调用其工具的 Home Assistant LLM API。",
+          "transcribe_qwen": "将 Qwen 的语音回复转录流式传入 Home Assistant。",
+          "transcribe_elevenlabs": "将 ElevenLabs 代理的回复文字流式传入 Home Assistant。关闭此项可获得最低的回复音频延迟。"
+        }
+      }
+    },
+    "abort": {
+      "reconfigure_successful": "实时模型已成功重新配置。"
+    },
+    "error": {
+      "invalid_speech_language": "请从下拉列表中选择语言或地区。",
+      "gemini_voice_catalog_unavailable": "无法加载 Gemini 音色库。请检查 API 密钥、重试，或关闭扩展音色库。",
+      "gemini_no_voices": "没有与该语音语言匹配的扩展音色。请尝试其他语言、清除该字段，或关闭扩展音色库。",
+      "gemini_invalid_voice": "请从当前列表中选择音色。",
+      "invalid_auth": "API 密钥未被接受。",
+      "cannot_connect": "无法创建或更新 ElevenLabs 代理。详情请查看日志。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "实时模型选项",
+        "description": "更新提供方连接与响应设置。",
+        "data": {
+          "aws_access_key_id": "AWS 访问密钥 ID",
+          "aws_secret_access_key": "AWS 秘密访问密钥",
+          "aws_session_token": "AWS 会话令牌",
+          "aws_region": "AWS 区域",
+          "transcribe_nova": "转录 Amazon Nova",
+          "api_key": "API 密钥",
+          "model": "实时模型",
+          "voice": "音色",
+          "speech_language": "语音语言 / 地区",
+          "use_extended_voices": "使用扩展音色库",
+          "system_instruction": "系统提示词",
+          "detailed_logging": "启用详细日志",
+          "transcribe_gemini": "转录 Gemini",
+          "transcribe_gpt": "转录 GPT",
+          "encourage_web_search": "鼓励联网搜索",
+          "search_grounding": "Google 搜索接地",
+          "enable_sound_responses": "提示音回复",
+          "follow_up_only_after_question": "仅当模型需要更多信息时才聆听追问",
+          "thinking_level": "思考级别",
+          "support_barge_in": "允许打断（插话）",
+          "response_timeout": "响应无活动超时",
+          "affective_dialog": "情感对话",
+          "llm_hass_api": "LLM API",
+          "transcribe_qwen": "转录 Qwen",
+          "transcribe_elevenlabs": "转录 ElevenLabs"
+        },
+        "data_description": {
+          "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
+          "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
+          "aws_region": "请选择您的 AWS 账户可访问所选 Nova Sonic 模型的区域。",
+          "transcribe_nova": "将 Amazon Nova Sonic 的语音回复转录流式传入 Home Assistant。",
+          "speech_language": "为语音回复选择语言或地区，或选择“使用 Gemini 默认值”来清除。",
+          "use_extended_voices": "为 Gemini Live 1 和 Gemini 4 Live 加载 Google 的扩展预置音色。提交后会按上面的语音语言或地区刷新音色列表。",
+          "model": "更换模型后，表单可能会刷新一次，只显示该模型支持的设置。对于 ElevenLabs Agents，这是代理使用的 LLM，可输入 ElevenLabs Agents 文档中的任意模型 ID。",
+          "search_grounding": "允许 Gemini 使用 Google 内置的搜索工具获取最新、可核实的网络信息。搜索查询可能产生额外的 Gemini API 费用。",
+          "enable_sound_responses": "对于简单的确认和操作结果，允许模型播放简短的提示音而不是语音。默认关闭。",
+          "follow_up_only_after_question": "除非模型在回复前或回复期间调用 keep_listening，否则返回唤醒词模式。如果模型提出问题但没有调用该工具，聆听会结束。默认关闭。",
+          "thinking_level": "Minimal 是 Gemini Live 1 和 Gemini 4 Live 的快速默认值。Low、Medium、High 会启用后台推理，可能增加响应时间。在 Gemini 3.8 Live Extended Thinking 上，Low 是默认值。",
+          "support_barge_in": "实验性功能：在实时模型说话时继续传输麦克风音频，让用户可以打断回复。需要支持全双工、播放期间持续传输麦克风音频的语音客户端/卫星设备，并可能增加实时音频用量。",
+          "response_timeout": "没有任何提供方响应活动的秒数，超过后实时会话会被丢弃。模型较慢或工具调用耗时较长时可调大。不会改变 Home Assistant 的外部 VAD 聆听超时。",
+          "affective_dialog": "让模型察觉您语音中的语气和情绪，并相应调整自己的说话风格，使回复更有同理心、更自然。仅适用于 Gemini 2.5 Flash Native Audio Preview (12-2025)。",
+          "llm_hass_api": "选择实时模型可以调用其工具的 Home Assistant LLM API。选择 Assist 可控制智能家居，选择 Memory Management 可使用长期记忆。",
+          "transcribe_qwen": "将 Qwen 的语音回复转录流式传入 Home Assistant。",
+          "transcribe_elevenlabs": "将 ElevenLabs 代理的回复文字流式传入 Home Assistant。关闭此项可获得最低的回复音频延迟。"
+        },
+        "menu_options": {
+          "basic": "模型设置",
+          "budget": "费用保护"
+        }
+      },
+      "basic": {
+        "title": "模型设置",
+        "description": "更新提供方连接与响应设置。",
+        "data": {
+          "aws_access_key_id": "AWS 访问密钥 ID",
+          "aws_secret_access_key": "AWS 秘密访问密钥",
+          "aws_session_token": "AWS 会话令牌",
+          "aws_region": "AWS 区域",
+          "transcribe_nova": "转录 Amazon Nova",
+          "api_key": "API 密钥",
+          "model": "实时模型",
+          "voice": "音色",
+          "speech_language": "语音语言 / 地区",
+          "use_extended_voices": "使用扩展音色库",
+          "system_instruction": "系统提示词",
+          "detailed_logging": "启用详细日志",
+          "transcribe_gemini": "转录 Gemini",
+          "transcribe_gpt": "转录 GPT",
+          "encourage_web_search": "鼓励联网搜索",
+          "search_grounding": "Google 搜索接地",
+          "enable_sound_responses": "提示音回复",
+          "follow_up_only_after_question": "仅当模型需要更多信息时才聆听追问",
+          "thinking_level": "思考级别",
+          "support_barge_in": "允许打断（插话）",
+          "response_timeout": "响应无活动超时",
+          "affective_dialog": "情感对话",
+          "llm_hass_api": "LLM API",
+          "transcribe_qwen": "转录 Qwen",
+          "transcribe_elevenlabs": "转录 ElevenLabs"
+        },
+        "data_description": {
+          "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
+          "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
+          "aws_region": "请选择您的 AWS 账户可访问所选 Nova Sonic 模型的区域。",
+          "transcribe_nova": "将 Amazon Nova Sonic 的语音回复转录流式传入 Home Assistant。",
+          "speech_language": "为语音回复选择语言或地区，或选择“使用 Gemini 默认值”来清除。",
+          "use_extended_voices": "为 Gemini Live 1 和 Gemini 4 Live 加载 Google 的扩展预置音色。提交后会按上面的语音语言或地区刷新音色列表。",
+          "model": "更换模型后，表单可能会刷新一次，只显示该模型支持的设置。对于 ElevenLabs Agents，这是代理使用的 LLM，可输入 ElevenLabs Agents 文档中的任意模型 ID。",
+          "search_grounding": "允许 Gemini 使用 Google 内置的搜索工具获取最新、可核实的网络信息。搜索查询可能产生额外的 Gemini API 费用。",
+          "enable_sound_responses": "对于简单的确认和操作结果，允许模型播放简短的提示音而不是语音。默认关闭。",
+          "follow_up_only_after_question": "除非模型在回复前或回复期间调用 keep_listening，否则返回唤醒词模式。如果模型提出问题但没有调用该工具，聆听会结束。默认关闭。",
+          "thinking_level": "Minimal 是 Gemini Live 1 和 Gemini 4 Live 的快速默认值。Low、Medium、High 会启用后台推理，可能增加响应时间。在 Gemini 3.8 Live Extended Thinking 上，Low 是默认值。",
+          "support_barge_in": "实验性功能：在实时模型说话时继续传输麦克风音频，让用户可以打断回复。需要支持全双工、播放期间持续传输麦克风音频的语音客户端/卫星设备，并可能增加实时音频用量。",
+          "response_timeout": "没有任何提供方响应活动的秒数，超过后实时会话会被丢弃。模型较慢或工具调用耗时较长时可调大。不会改变 Home Assistant 的外部 VAD 聆听超时。",
+          "affective_dialog": "让模型察觉您语音中的语气和情绪，并相应调整自己的说话风格，使回复更有同理心、更自然。仅适用于 Gemini 2.5 Flash Native Audio Preview (12-2025)。",
+          "llm_hass_api": "选择实时模型可以调用其工具的 Home Assistant LLM API。选择 Assist 可控制智能家居，选择 Memory Management 可使用长期记忆。",
+          "transcribe_qwen": "将 Qwen 的语音回复转录流式传入 Home Assistant。",
+          "transcribe_elevenlabs": "将 ElevenLabs 代理的回复文字流式传入 Home Assistant。关闭此项可获得最低的回复音频延迟。"
+        }
+      },
+      "budget": {
+        "title": "费用保护",
+        "description": "设置可选的每日/每月 Token 与费用上限、每百万 Token 的人民币价格，以及麦克风静音阈值。填 0 表示关闭该项限制。费用仅为估算，以提供方账单为准；缺少用量数据时，已设置的上限会暂停新请求。",
+        "data": {
+          "floor": "麦克风静音阈值",
+          "price_input_text": "输入文本价格",
+          "price_input_audio": "输入音频价格",
+          "price_output_text": "输出文本价格",
+          "price_output_audio": "输出音频价格",
+          "limit_day_tokens": "每日 Token 上限",
+          "limit_day_cost": "每日费用上限",
+          "limit_month_tokens": "每月 Token 上限",
+          "limit_month_cost": "每月费用上限"
+        },
+        "data_description": {
+          "floor": "判定一段录音是否包含语音时会忽略低于该值的采样。环境嘈杂时可调高，说话轻柔时可调低。默认 32。",
+          "price_input_text": "每百万输入文本 Token 的人民币价格。填写全部四项价格后才会启用费用估算和费用上限。",
+          "price_input_audio": "每百万输入音频 Token 的人民币价格。填写全部四项价格后才会启用费用估算和费用上限。",
+          "price_output_text": "每百万输出文本 Token 的人民币价格。填写全部四项价格后才会启用费用估算和费用上限。",
+          "price_output_audio": "每百万输出音频 Token 的人民币价格。填写全部四项价格后才会启用费用估算和费用上限。",
+          "limit_day_tokens": "每日累计 Token 上限。0 表示不限制。",
+          "limit_day_cost": "每日预估费用上限（人民币）。0 表示不限制；需先填写全部四项价格。",
+          "limit_month_tokens": "每月累计 Token 上限。0 表示不限制。",
+          "limit_month_cost": "每月预估费用上限（人民币）。0 表示不限制；需先填写全部四项价格。"
+        }
+      }
+    },
+    "error": {
+      "invalid_speech_language": "请从下拉列表中选择语言或地区。",
+      "gemini_voice_catalog_unavailable": "无法加载 Gemini 音色库。请检查 API 密钥、重试，或关闭扩展音色库。",
+      "gemini_no_voices": "没有与该语音语言匹配的扩展音色。请尝试其他语言、清除该字段，或关闭扩展音色库。",
+      "gemini_invalid_voice": "请从当前列表中选择音色。",
+      "invalid_auth": "API 密钥未被接受。",
+      "cannot_connect": "无法创建或更新 ElevenLabs 代理。详情请查看日志。",
+      "missing_prices": "使用费用上限前请填写全部四项价格。"
+    }
+  },
+  "issues": {
+    "spending_cap_exceeded": {
+      "title": "Gemini Live 无法计费",
+      "description": "**{entry_title}** 使用的 Google AI 项目因支出上限或预付余额已耗尽，无法处理 Gemini Live 请求。[管理项目的结算]({spending_cap_url})，然后重试 Gemini Live。Gemini Live 成功连接后，此问题会自动消除。"
+    },
+    "quota_exceeded": {
+      "title": "Gemini Live API 配额超限",
+      "description": "**{entry_title}** 使用的 Google AI 项目因超出某项 API 配额，无法处理 Gemini Live 请求。这可能是请求、令牌或其他用量限制，并不一定表示结算余额已耗尽。[查看项目的 API 限额和用量]({quota_url})，必要时检查结算，然后重试。Gemini Live 成功连接后，此问题会自动消除。"
+    },
+    "openai_no_credits": {
+      "title": "OpenAI 额度已用尽",
+      "description": "**{entry_title}** 使用的 OpenAI 账户因额度不足，无法处理 GPT Realtime 请求。[为账户充值]({billing_url})，然后重试 GPT Realtime。GPT Realtime 成功连接后，此问题会自动消除。"
+    }
+  },
+  "entity": {
+    "stt": {
+      "live_stt": {
+        "name": "语音转文字"
+      }
+    },
+    "tts": {
+      "live_tts": {
+        "name": "文字转语音"
+      }
+    },
+    "conversation": {
+      "live_conversation": {
+        "name": "对话"
+      }
+    },
+    "sensor": {
+      "tokens": {
+        "name": "总 Token"
+      },
+      "input": {
+        "name": "输入 Token"
+      },
+      "output": {
+        "name": "输出 Token"
+      },
+      "input_text": {
+        "name": "输入文本 Token"
+      },
+      "input_audio": {
+        "name": "输入音频 Token"
+      },
+      "output_text": {
+        "name": "输出文本 Token"
+      },
+      "output_audio": {
+        "name": "输出音频 Token"
+      },
+      "cached": {
+        "name": "缓存 Token"
+      },
+      "duration_ms": {
+        "name": "响应耗时"
+      },
+      "first_ms": {
+        "name": "首包延迟"
+      },
+      "cost": {
+        "name": "预估费用"
+      },
+      "day_requests": {
+        "name": "今日响应次数"
+      },
+      "day_connections": {
+        "name": "今日连接次数"
+      },
+      "day_tokens": {
+        "name": "今日 Token"
+      },
+      "day_cost": {
+        "name": "今日预估费用"
+      },
+      "month_requests": {
+        "name": "本月响应次数"
+      },
+      "month_connections": {
+        "name": "本月连接次数"
+      },
+      "month_tokens": {
+        "name": "本月 Token"
+      },
+      "month_cost": {
+        "name": "本月预估费用"
+      }
+    }
+  }
+}

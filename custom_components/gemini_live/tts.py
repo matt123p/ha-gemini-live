@@ -20,12 +20,14 @@ from homeassistant.components.tts.entity import TTSAudioRequest, TTSAudioRespons
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .compat import supports_tts_interruption
 from .const import (
     CONF_PROVIDER,
     CONF_ENABLE_SOUND_RESPONSES,
+    CONF_MODEL,
     CONF_SUPPORT_BARGE_IN,
     DEFAULT_ENABLE_SOUND_RESPONSES,
     DOMAIN,
@@ -33,6 +35,7 @@ from .const import (
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_NOVA,
     PROVIDER_ELEVENLABS,
     ELEVENLABS_SUPPORTED_LANGUAGES,
@@ -60,6 +63,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeTTS,
         PROVIDER_QWEN: QwenRealtimeTTS,
+        PROVIDER_QWEN_CN: QwenChinaTTS,
         PROVIDER_NOVA: NovaBedrockTTS,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsTTS,
     }.get(provider, GeminiLiveTTS)
@@ -80,6 +84,8 @@ class GeminiLiveTTS(TextToSpeechEntity):
     """
 
     _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "live_tts"
     integration_domain = DOMAIN
     integration_name = "Gemini Live"
     turn_store_key = GEMINI_TURN_STORE_KEY
@@ -89,6 +95,12 @@ class GeminiLiveTTS(TextToSpeechEntity):
         """Initialize the TTS entity."""
         self.entry = entry
         config = {**entry.data, **entry.options}
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=getattr(entry, "title", None) or self.integration_name,
+            manufacturer=self.integration_name,
+            model=config.get(CONF_MODEL),
+        )
         self._support_barge_in = bool(
             config.get(CONF_SUPPORT_BARGE_IN, False)
         ) and supports_tts_interruption()
@@ -96,7 +108,6 @@ class GeminiLiveTTS(TextToSpeechEntity):
         self._native_rate_output = not self._support_barge_in and not bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
-        self._attr_name = self.integration_name
         self._attr_unique_id = f"{entry.entry_id}_tts"
 
     @property
@@ -255,6 +266,12 @@ class QwenRealtimeTTS(GeminiLiveTTS):
     integration_name = "Qwen Realtime"
 
     supported_language_codes = QWEN_SUPPORTED_LANGUAGES
+
+
+class QwenChinaTTS(QwenRealtimeTTS):
+    """Play native audio from the China mainland Qwen endpoint."""
+
+    integration_name = "Qwen China"
 
 
 class NovaBedrockTTS(GeminiLiveTTS):

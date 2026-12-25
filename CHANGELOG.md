@@ -20,6 +20,40 @@ in [PR #27](https://github.com/matt123p/ha-gemini-live/pull/27).
 
 ### Other changes
 
+- Added **Qwen China** as a new provider. It uses the China mainland Qwen
+  Omni Realtime endpoint (Beijing region) from the Alibaba Cloud console,
+  while the existing QwenCloud provider keeps using the international
+  endpoint. Models, voices, tool calling, barge-in, and transcripts work the
+  same on both. Existing Qwen entries are unaffected.
+
+- Added Simplified Chinese (`zh-Hans`) and Traditional Chinese (`zh-Hant`)
+  translations for the config flow, options flow, error messages, repair
+  issues, and entity names.
+
+- Modernized how the integration's entities are shown. The STT, TTS, and
+  conversation entities of each config entry now belong to a device, use
+  Home Assistant's entity naming (grouped under the entry, with translated
+  names), and their entity IDs stay unchanged after updating.
+
+- Added `categories` (`ai_voice.voice_assistants`, `ai_voice.speech`) and
+  `connectivity` (`cloud`) to the manifest, sorted its keys per hassfest,
+  and bumped the version to 1.1.0.
+
+- Added usage and cost diagnostics for the QwenCloud, Qwen China, and OpenAI
+  providers. Each entry now reports token counts, response timing, request and
+  connection counts, and estimated costs through diagnostic sensors that are
+  created lazily as soon as a value has been measured. The options flow gains
+  a Budget protection page for optional daily/monthly token and cost limits,
+  per-million-token prices in CNY, and the microphone silence threshold;
+  reaching a limit pauses new requests and raises a notification. Metered
+  providers also check the budget before every paid response, including
+  continuations after tool calls.
+
+- Hardened the Qwen Realtime protocol handling: duplicate responses and tool
+  calls are ignored, tool-call rounds are bounded, voice tool calls wait for
+  the input transcript, playback echoes are suppressed, and near-silent audio
+  no longer triggers a paid response when metering is active.
+
 - Strengthened the prompt and `keep_listening` tool description for conditional
   follow-ups. The assistant is now instructed to clarify ambiguous requests
   and call `keep_listening` before speaking whenever it expects a reply.
