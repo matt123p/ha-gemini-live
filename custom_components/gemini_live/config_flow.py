@@ -73,6 +73,7 @@ from .const import (
     MAX_RESPONSE_TIMEOUT,
     MIN_RESPONSE_TIMEOUT,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_TRANSCRIBE_ELEVENLABS,
     ELEVENLABS_AVAILABLE_MODELS,
@@ -120,6 +121,7 @@ PROVIDER_SELECTOR = selector.SelectSelector(
             selector.SelectOptionDict(value=PROVIDER_GEMINI, label="Google Gemini"),
             selector.SelectOptionDict(value=PROVIDER_OPENAI, label="OpenAI"),
             selector.SelectOptionDict(value=PROVIDER_QWEN, label="QwenCloud"),
+            selector.SelectOptionDict(value=PROVIDER_QWEN_CN, label="Qwen China"),
             selector.SelectOptionDict(value=PROVIDER_NOVA, label="Amazon Nova (Bedrock)"),
             selector.SelectOptionDict(
                 value=PROVIDER_ELEVENLABS, label="ElevenLabs Agents"
@@ -251,7 +253,7 @@ def _provider_schema(
     is_gemini = provider == PROVIDER_GEMINI
     is_nova = provider == PROVIDER_NOVA
     is_elevenlabs = provider == PROVIDER_ELEVENLABS
-    is_qwen = provider == PROVIDER_QWEN
+    is_qwen = provider in (PROVIDER_QWEN, PROVIDER_QWEN_CN)
     is_openai = provider == PROVIDER_OPENAI
     is_personaplex = provider == PROVIDER_PERSONAPLEX
     models = (
@@ -791,6 +793,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             title = {
                 PROVIDER_OPENAI: "GPT Realtime",
                 PROVIDER_QWEN: "Qwen Realtime",
+                PROVIDER_QWEN_CN: "Qwen China",
                 PROVIDER_NOVA: "Amazon Nova Sonic",
                 PROVIDER_PERSONAPLEX: "PersonaPlex",
             }.get(selected_provider, "Gemini Live")
@@ -802,6 +805,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
                 "provider": {
                     PROVIDER_OPENAI: "OpenAI",
                     PROVIDER_QWEN: "QwenCloud",
+                    PROVIDER_QWEN_CN: "Qwen China",
                     PROVIDER_NOVA: "Amazon Nova (Bedrock)",
                     PROVIDER_PERSONAPLEX: "fal.ai PersonaPlex",
                 }.get(selected_provider, "Google Gemini")
