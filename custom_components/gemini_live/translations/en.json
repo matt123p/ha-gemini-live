@@ -287,6 +287,21 @@
     }
   },
   "entity": {
+    "stt": {
+      "live_stt": {
+        "name": "Speech to text"
+      }
+    },
+    "tts": {
+      "live_tts": {
+        "name": "Text to speech"
+      }
+    },
+    "conversation": {
+      "live_conversation": {
+        "name": "Conversation"
+      }
+    },
     "sensor": {
       "tokens": {
         "name": "Total tokens"

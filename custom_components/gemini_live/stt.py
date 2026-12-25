@@ -27,6 +27,7 @@ from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import chat_session, llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
@@ -605,8 +606,16 @@ class LiveModelSTT(SpeechToTextEntity):
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
         self.entry = entry
-        self._attr_name = self.integration_name
+        config = {**entry.data, **entry.options}
+        self._attr_has_entity_name = True
         self._attr_unique_id = f"{entry.entry_id}_stt"
+        self._attr_translation_key = "live_stt"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=getattr(entry, "title", None) or self.integration_name,
+            manufacturer=self.integration_name,
+            model=config.get(CONF_MODEL),
+        )
 
     async def _async_create_client(self, api_key: str) -> Any:
         """Create the selected provider adapter."""
@@ -620,14 +629,6 @@ class LiveModelSTT(SpeechToTextEntity):
     def _set_detailed_logging(self, enabled: bool) -> None:
         """Set provider package logging verbosity."""
         set_detailed_logging(enabled)
-
-    @property
-    def name(self) -> str:
-        return self._attr_name
-
-    @property
-    def unique_id(self) -> str:
-        return self._attr_unique_id
 
     def _effective_support_barge_in(self) -> bool:
         """Return whether barge-in is both configured and supported by Core."""
@@ -1040,6 +1041,15 @@ class LiveModelSTT(SpeechToTextEntity):
                 try:
                     _LOGGER.warning("[turn=%s] receive_responses started", turn_id)
                     async for response in session.receive():
+                        if (
+                            response.no_speech
+                            and config.get(CONF_PROVIDER)
+                            in (PROVIDER_QWEN, PROVIDER_QWEN_CN)
+                        ):
+                            session_manager.complete_conversation(conversation_id)
+                            if not first_audio.is_set():
+                                no_speech_detected = True
+                            break
                         if (
                             response.no_speech
                             and not first_audio.is_set()
@@ -1470,6 +1480,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     # timeout. An empty result ends the pipeline run as
                     # "no text recognized", which satellites treat as silence.
                     publish_task.cancel()
+                    if config.get(CONF_PROVIDER) in (PROVIDER_QWEN, PROVIDER_QWEN_CN):
+                        return silent_success()
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if receive_task in done:
                     if not send_task.done():
@@ -1540,6 +1552,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     # The provider may report silence after the microphone
                     # stream already ended; the result is the same.
                     publish_task.cancel()
+                    if config.get(CONF_PROVIDER) in (PROVIDER_QWEN, PROVIDER_QWEN_CN):
+                        return silent_success()
                     return SpeechResult(None, SpeechResultState.SUCCESS)
                 if first_audio.is_set():
                     await publish_task
