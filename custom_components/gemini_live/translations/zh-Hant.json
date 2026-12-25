@@ -179,6 +179,86 @@
           "llm_hass_api": "選擇即時模型可以呼叫其工具的 Home Assistant LLM API。選擇 Assist 可控制智慧家庭，選擇 Memory Management 可使用長期記憶。",
           "transcribe_qwen": "將 Qwen 的語音回覆轉錄串流傳入 Home Assistant。",
           "transcribe_elevenlabs": "將 ElevenLabs 代理的回覆文字串流傳入 Home Assistant。關閉此項可獲得最低的回覆音訊延遲。"
+        },
+        "menu_options": {
+          "basic": "模型設定",
+          "budget": "費用保護"
+        }
+      },
+      "basic": {
+        "title": "模型設定",
+        "description": "更新提供方連線與回應設定。",
+        "data": {
+          "aws_access_key_id": "AWS 存取金鑰 ID",
+          "aws_secret_access_key": "AWS 私密存取金鑰",
+          "aws_session_token": "AWS 工作階段權杖",
+          "aws_region": "AWS 區域",
+          "transcribe_nova": "轉錄 Amazon Nova",
+          "api_key": "API 金鑰",
+          "model": "即時模型",
+          "voice": "音色",
+          "speech_language": "語音語言 / 地區",
+          "use_extended_voices": "使用擴充音色庫",
+          "system_instruction": "系統提示詞",
+          "detailed_logging": "啟用詳細日誌",
+          "transcribe_gemini": "轉錄 Gemini",
+          "transcribe_gpt": "轉錄 GPT",
+          "encourage_web_search": "鼓勵連網搜尋",
+          "search_grounding": "Google 搜尋接地",
+          "enable_sound_responses": "提示音回覆",
+          "follow_up_only_after_question": "僅當模型需要更多資訊時才聆聽追問",
+          "thinking_level": "思考等級",
+          "support_barge_in": "允許打斷（插話）",
+          "response_timeout": "回應無活動逾時",
+          "affective_dialog": "情感對話",
+          "llm_hass_api": "LLM API",
+          "transcribe_qwen": "轉錄 Qwen",
+          "transcribe_elevenlabs": "轉錄 ElevenLabs"
+        },
+        "data_description": {
+          "aws_access_key_id": "請使用有權呼叫所選 Bedrock 模型的 IAM 身分。音訊、文字、Home Assistant 工具架構和工具結果都會傳送到 Bedrock。",
+          "aws_session_token": "使用臨時 AWS 憑證時請提供工作階段權杖。",
+          "aws_region": "請選擇您的 AWS 帳戶可存取所選 Nova Sonic 模型的區域。",
+          "transcribe_nova": "將 Amazon Nova Sonic 的語音回覆轉錄串流傳入 Home Assistant。",
+          "speech_language": "為語音回覆選擇語言或地區，或選擇「使用 Gemini 預設值」來清除。",
+          "use_extended_voices": "為 Gemini Live 1 與 Gemini 4 Live 載入 Google 的擴充預設音色。提交後會依上面的語音語言或地區重新整理音色清單。",
+          "model": "更換模型後，表單可能會重新整理一次，只顯示該模型支援的設定。對於 ElevenLabs Agents，這是代理使用的 LLM，可輸入 ElevenLabs Agents 文件中的任意模型 ID。",
+          "search_grounding": "允許 Gemini 使用 Google 內建的搜尋工具取得最新、可查證的網路資訊。搜尋查詢可能產生額外的 Gemini API 費用。",
+          "enable_sound_responses": "對於簡單的確認和操作結果，允許模型播放簡短的提示音而不是語音。預設關閉。",
+          "follow_up_only_after_question": "除非模型在回覆前或回覆期間呼叫 keep_listening，否則返回喚醒詞模式。如果模型提出問題但沒有呼叫該工具，聆聽會結束。預設關閉。",
+          "thinking_level": "Minimal 是 Gemini Live 1 與 Gemini 4 Live 的快速預設值。Low、Medium、High 會啟用背景推理，可能增加回應時間。在 Gemini 3.8 Live Extended Thinking 上，Low 是預設值。",
+          "support_barge_in": "實驗性功能：在即時模型說話時繼續傳輸麥克風音訊，讓使用者可以打斷回覆。需要支援全雙工、播放期間持續傳輸麥克風音訊的語音用戶端/衛星裝置，並可能增加即時音訊用量。",
+          "response_timeout": "沒有任何提供方回應活動的秒數，超過後即時工作階段會被捨棄。模型較慢或工具呼叫耗時較長時可調大。不會改變 Home Assistant 的外部 VAD 聆聽逾時。",
+          "affective_dialog": "讓模型察覺您語音中的語氣和情緒，並相應調整自己的說話風格，使回覆更有同理心、更自然。僅適用於 Gemini 2.5 Flash Native Audio Preview (12-2025)。",
+          "llm_hass_api": "選擇即時模型可以呼叫其工具的 Home Assistant LLM API。選擇 Assist 可控制智慧家庭，選擇 Memory Management 可使用長期記憶。",
+          "transcribe_qwen": "將 Qwen 的語音回覆轉錄串流傳入 Home Assistant。",
+          "transcribe_elevenlabs": "將 ElevenLabs 代理的回覆文字串流傳入 Home Assistant。關閉此項可獲得最低的回覆音訊延遲。"
+        }
+      },
+      "budget": {
+        "title": "費用保護",
+        "description": "設定可選的每日/每月 Token 與費用上限、每百萬 Token 的人民幣價格，以及麥克風靜音閾值。填 0 表示關閉該項限制。費用僅為估算，以提供方帳單為準；缺少用量資料時，已設定的上限會暫停新請求。",
+        "data": {
+          "floor": "麥克風靜音閾值",
+          "price_input_text": "輸入文字價格",
+          "price_input_audio": "輸入音訊價格",
+          "price_output_text": "輸出文字價格",
+          "price_output_audio": "輸出音訊價格",
+          "limit_day_tokens": "每日 Token 上限",
+          "limit_day_cost": "每日費用上限",
+          "limit_month_tokens": "每月 Token 上限",
+          "limit_month_cost": "每月費用上限"
+        },
+        "data_description": {
+          "floor": "判定一段錄音是否包含語音時會忽略低於該值的取樣。環境吵雜時可調高，說話輕柔時可調低。預設 32。",
+          "price_input_text": "每百萬輸入文字 Token 的人民幣價格。填寫全部四項價格後才會啟用費用估算和費用上限。",
+          "price_input_audio": "每百萬輸入音訊 Token 的人民幣價格。填寫全部四項價格後才會啟用費用估算和費用上限。",
+          "price_output_text": "每百萬輸出文字 Token 的人民幣價格。填寫全部四項價格後才會啟用費用估算和費用上限。",
+          "price_output_audio": "每百萬輸出音訊 Token 的人民幣價格。填寫全部四項價格後才會啟用費用估算和費用上限。",
+          "limit_day_tokens": "每日累計 Token 上限。0 表示不限制。",
+          "limit_day_cost": "每日預估費用上限（人民幣）。0 表示不限制；需先填寫全部四項價格。",
+          "limit_month_tokens": "每月累計 Token 上限。0 表示不限制。",
+          "limit_month_cost": "每月預估費用上限（人民幣）。0 表示不限制；需先填寫全部四項價格。"
         }
       }
     },
@@ -188,7 +268,8 @@
       "gemini_no_voices": "沒有與該語音語言相符的擴充音色。請嘗試其他語言、清除該欄位，或關閉擴充音色庫。",
       "gemini_invalid_voice": "請從目前的清單中選擇音色。",
       "invalid_auth": "API 金鑰未被接受。",
-      "cannot_connect": "無法建立或更新 ElevenLabs 代理。詳情請查看日誌。"
+      "cannot_connect": "無法建立或更新 ElevenLabs 代理。詳情請查看日誌。",
+      "missing_prices": "使用費用上限前請填寫全部四項價格。"
     }
   },
   "issues": {
@@ -203,6 +284,67 @@
     "openai_no_credits": {
       "title": "OpenAI 額度已用盡",
       "description": "**{entry_title}** 使用的 OpenAI 帳戶因額度不足，無法處理 GPT Realtime 請求。[為帳戶儲值]({billing_url})，然後重試 GPT Realtime。GPT Realtime 成功連線後，此問題會自動消除。"
+    }
+  },
+  "entity": {
+    "sensor": {
+      "tokens": {
+        "name": "總 Token"
+      },
+      "input": {
+        "name": "輸入 Token"
+      },
+      "output": {
+        "name": "輸出 Token"
+      },
+      "input_text": {
+        "name": "輸入文字 Token"
+      },
+      "input_audio": {
+        "name": "輸入音訊 Token"
+      },
+      "output_text": {
+        "name": "輸出文字 Token"
+      },
+      "output_audio": {
+        "name": "輸出音訊 Token"
+      },
+      "cached": {
+        "name": "快取 Token"
+      },
+      "duration_ms": {
+        "name": "回應耗時"
+      },
+      "first_ms": {
+        "name": "首包延遲"
+      },
+      "cost": {
+        "name": "預估費用"
+      },
+      "day_requests": {
+        "name": "今日回應次數"
+      },
+      "day_connections": {
+        "name": "今日連線次數"
+      },
+      "day_tokens": {
+        "name": "今日 Token"
+      },
+      "day_cost": {
+        "name": "今日預估費用"
+      },
+      "month_requests": {
+        "name": "本月回應次數"
+      },
+      "month_connections": {
+        "name": "本月連線次數"
+      },
+      "month_tokens": {
+        "name": "本月 Token"
+      },
+      "month_cost": {
+        "name": "本月預估費用"
+      }
     }
   }
 }

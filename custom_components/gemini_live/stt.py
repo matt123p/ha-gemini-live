@@ -1006,7 +1006,9 @@ class LiveModelSTT(SpeechToTextEntity):
 
                     if audio_sent:
                         _LOGGER.debug("[turn=%s] signalling audio stream end", turn_id)
-                        await session.end_audio()
+                        if await session.end_audio() is False:
+                            audio_sent = False
+                            session_manager.complete_conversation(conversation_id)
                 except asyncio.CancelledError:
                     _LOGGER.warning(
                         "[turn=%s] audio sender cancelled (response_started=%s)",

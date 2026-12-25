@@ -118,6 +118,22 @@ ELEVENLABS_SUPPORTED_LANGUAGES = [
 ]
 
 
+CONF_FLOOR = "floor"
+DEFAULT_SILENCE_FLOOR = 32
+# Providers whose realtime responses report per-response usage, so usage and
+# cost metering (budget protection) is available for them.
+METER_PROVIDERS = (PROVIDER_QWEN, PROVIDER_QWEN_CN, PROVIDER_OPENAI)
+PROVIDER_NAMES = {
+    PROVIDER_GEMINI: "Gemini Live",
+    PROVIDER_OPENAI: "GPT Realtime",
+    PROVIDER_QWEN: "Qwen Realtime",
+    PROVIDER_QWEN_CN: "Qwen China",
+    PROVIDER_NOVA: "Amazon Nova Sonic",
+    PROVIDER_ELEVENLABS: "ElevenLabs Agents",
+    PROVIDER_PERSONAPLEX: "PersonaPlex",
+}
+
+
 def qwen_supports_tools(model: str | None) -> bool:
     """Only expose documented, function-calling Omni Realtime models."""
     return model in QWEN_AVAILABLE_MODELS
