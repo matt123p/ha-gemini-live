@@ -2,6 +2,9 @@
 
 Protocol: https://docs.qwencloud.com/api-reference/real-time-multimodal/client-events
 Audio is raw mono PCM16: 16 kHz input, 24 kHz output.
+
+The same adapter serves the international QwenCloud endpoint and the China
+mainland endpoint; they differ only in the WebSocket URL.
 """
 
 from __future__ import annotations
@@ -16,8 +19,14 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
 
-from .const import QWEN_REALTIME_URL, qwen_supports_tools
+from .const import (
+    CONF_FLOOR,
+    DEFAULT_SILENCE_FLOOR,
+    QWEN_REALTIME_URL,
+    qwen_supports_tools,
+)
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
+from .meter import Tracker
 
 
 class QwenRealtimeError(Exception):
@@ -27,30 +36,41 @@ class QwenRealtimeError(Exception):
 class QwenRealtimeClient:
     """Create configured sessions using Home Assistant's HTTP session."""
 
-    def __init__(self, session: ClientSession, api_key: str) -> None:
+    def __init__(
+        self,
+        session: ClientSession,
+        api_key: str,
+        url: str = QWEN_REALTIME_URL,
+    ) -> None:
         self._session = session
         self._api_key = api_key
+        self._url = url
 
     def connect(self, config: LiveConfig) -> _QwenConnect:
         if not qwen_supports_tools(config.model):
             raise QwenRealtimeError(
                 "Unsupported Qwen model: select a function-calling Omni Realtime model"
             )
-        return _QwenConnect(self._session, self._api_key, config)
+        return _QwenConnect(self._session, self._api_key, self._url, config)
 
 
 class _QwenConnect:
     def __init__(
-        self, http_session: ClientSession, api_key: str, config: LiveConfig
+        self,
+        http_session: ClientSession,
+        api_key: str,
+        url: str,
+        config: LiveConfig,
     ) -> None:
         self._http_session = http_session
         self._api_key = api_key
+        self._url = url
         self._config = config
         self._session: QwenRealtimeSession | None = None
 
     async def __aenter__(self) -> QwenRealtimeSession:
         websocket = await self._http_session.ws_connect(
-            QWEN_REALTIME_URL,
+            self._url,
             params={"model": self._config.model},
             headers={"Authorization": f"Bearer {self._api_key}"},
             heartbeat=20,
@@ -69,13 +89,15 @@ class _QwenConnect:
             await self._session.async_close()
 
 
-class QwenRealtimeSession:
+class QwenRealtimeSession(Tracker):
     """Translate Qwen events without exposing its protocol to the pipeline."""
 
     def __init__(self, websocket: ClientWebSocketResponse) -> None:
         self._ws = websocket
         self._support_barge_in = False
         self._transcribe_output = True
+        self._audio = False
+        self._active_samples = 0
 
     @property
     def is_open(self) -> bool:
@@ -146,6 +168,15 @@ class QwenRealtimeSession:
                 raise _error(event)
 
     async def send_audio(self, audio: bytes) -> None:
+        self.ensure_budget()
+        if not self._support_barge_in and self.meter is not None:
+            self._audio = True
+            if self._active_samples < 160:
+                threshold = self.meter.c.get(CONF_FLOOR, DEFAULT_SILENCE_FLOOR)
+                self._active_samples += sum(
+                    abs(v) >= threshold
+                    for v in memoryview(audio[: len(audio) // 2 * 2]).cast("h")
+                )
         # The shared STT stage already supplies 16 kHz PCM. Do not resample it.
         await self._send(
             {
@@ -154,12 +185,26 @@ class QwenRealtimeSession:
             }
         )
 
-    async def end_audio(self) -> None:
+    async def end_audio(self) -> bool | None:
         if not self._support_barge_in:
+            if self.meter is not None:
+                # Drop near-silent captures so background noise does not
+                # trigger a paid response.
+                if not self._audio:
+                    return False
+                self._audio = False
+                active = self._active_samples
+                self._active_samples = 0
+                if active < 160:
+                    return False
+            self.ensure_budget()
             await self._send({"type": "input_audio_buffer.commit"})
+            self.begin()
             await self._send({"type": "response.create"})
+        return None
 
     async def send_text(self, text: str) -> None:
+        self.ensure_budget()
         await self._send(
             {
                 "type": "conversation.item.create",
@@ -170,9 +215,12 @@ class QwenRealtimeSession:
                 },
             }
         )
+        self.begin()
         await self._send({"type": "response.create"})
 
     async def send_tool_responses(self, responses: list[LiveToolResponse]) -> None:
+        if responses:
+            self.ensure_budget()
         for result in responses:
             if not result.call_id:
                 raise QwenRealtimeError("Qwen tool response has no call ID")
@@ -187,6 +235,7 @@ class QwenRealtimeSession:
                 }
             )
         if responses:
+            self.begin()
             await self._send({"type": "response.create"})
 
     async def receive(self) -> AsyncIterator[LiveEvent]:
@@ -196,6 +245,7 @@ class QwenRealtimeSession:
         while True:
             event = await self._receive_event()
             kind = event.get("type")
+            self.observe(event)
             if (
                 kind == "error"
                 or kind == "conversation.item.input_audio_transcription.failed"
@@ -277,6 +327,8 @@ class QwenRealtimeSession:
             await self._ws.close()
 
     async def _send(self, event: dict[str, Any]) -> None:
+        if event.get("type") == "response.create":
+            self.ensure_budget()
         await self._ws.send_json({"event_id": f"event_{uuid4().hex}", **event})
 
     async def _receive_event(self) -> dict[str, Any]:

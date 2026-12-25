@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 from homeassistant.core import Context, HomeAssistant
 
 from .live import LiveClient, LiveConfig, LiveSession
+from .meter import BudgetExceeded
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -305,8 +306,10 @@ class _LiveConnection:
 class LiveSessionManager:
     """Own one live-model connection per Home Assistant conversation."""
 
-    def __init__(self) -> None:
+    def __init__(self, config: dict[str, Any] | None = None, meter: Any = None) -> None:
         """Initialize the manager."""
+        self.config = config or {}
+        self.meter = meter
         self._connections: dict[str, _LiveConnection] = {}
         self._completed_conversations: set[str] = set()
         self._sessions_to_retire: set[str] = set()
@@ -329,6 +332,9 @@ class LiveSessionManager:
         signature = self._config_signature(config)
         conversation_lock = self._lock_for(conversation_id)
         async with conversation_lock:
+            if self.meter and self.meter.blocked():
+                self.complete_conversation(conversation_id)
+                raise BudgetExceeded("Voice budget unavailable or exhausted")
             connection = self._connections.get(conversation_id)
             if connection and (
                 connection.config_signature != signature
@@ -345,6 +351,9 @@ class LiveSessionManager:
                     config_signature=signature,
                 )
                 self._connections[conversation_id] = connection
+                if self.meter:
+                    session.meter = self.meter
+                    self.meter.opened()
                 _LOGGER.info(
                     "Opened live-model session for conversation %s with config %s",
                     conversation_id,
@@ -365,6 +374,8 @@ class LiveSessionManager:
                     await self._async_close(conversation_id, connection)
                 raise
             except Exception:
+                if self.meter:
+                    self.complete_conversation(conversation_id)
                 await self._async_close(conversation_id, connection)
                 raise
             finally:

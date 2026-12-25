@@ -33,6 +33,7 @@ from .const import (
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_NOVA,
     PROVIDER_ELEVENLABS,
     ELEVENLABS_SUPPORTED_LANGUAGES,
@@ -60,6 +61,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeTTS,
         PROVIDER_QWEN: QwenRealtimeTTS,
+        PROVIDER_QWEN_CN: QwenChinaTTS,
         PROVIDER_NOVA: NovaBedrockTTS,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsTTS,
     }.get(provider, GeminiLiveTTS)
@@ -255,6 +257,12 @@ class QwenRealtimeTTS(GeminiLiveTTS):
     integration_name = "Qwen Realtime"
 
     supported_language_codes = QWEN_SUPPORTED_LANGUAGES
+
+
+class QwenChinaTTS(QwenRealtimeTTS):
+    """Play native audio from the China mainland Qwen endpoint."""
+
+    integration_name = "Qwen China"
 
 
 class NovaBedrockTTS(GeminiLiveTTS):

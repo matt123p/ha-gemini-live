@@ -27,6 +27,7 @@ from .const import (
     CONF_ELEVENLABS_AGENT_ID,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
+    CONF_FLOOR,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_MODEL,
     CONF_PROVIDER,
@@ -48,6 +49,7 @@ from .const import (
     DEFAULT_MODEL,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SEARCH_GROUNDING,
+    DEFAULT_SILENCE_FLOOR,
     DEFAULT_SUPPORT_BARGE_IN,
     DEFAULT_THINKING_LEVEL,
     DEFAULT_TRANSCRIBE_GEMINI,
@@ -71,8 +73,10 @@ from .const import (
     PERSONAPLEX_DEFAULT_MODEL,
     PERSONAPLEX_DEFAULT_VOICE,
     MAX_RESPONSE_TIMEOUT,
+    METER_PROVIDERS,
     MIN_RESPONSE_TIMEOUT,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_TRANSCRIBE_ELEVENLABS,
     ELEVENLABS_AVAILABLE_MODELS,
@@ -102,6 +106,7 @@ from .elevenlabs import (
     async_update_agent,
 )
 from .gemini import GeminiVoice, async_list_gemini_voices
+from .meter import LIMITS, PARTS, PERIODS
 
 _LOGGER = logging.getLogger(__name__)
 _SPEECH_LANGUAGE_TAG = re.compile(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*")
@@ -120,6 +125,7 @@ PROVIDER_SELECTOR = selector.SelectSelector(
             selector.SelectOptionDict(value=PROVIDER_GEMINI, label="Google Gemini"),
             selector.SelectOptionDict(value=PROVIDER_OPENAI, label="OpenAI"),
             selector.SelectOptionDict(value=PROVIDER_QWEN, label="QwenCloud"),
+            selector.SelectOptionDict(value=PROVIDER_QWEN_CN, label="Qwen China"),
             selector.SelectOptionDict(value=PROVIDER_NOVA, label="Amazon Nova (Bedrock)"),
             selector.SelectOptionDict(
                 value=PROVIDER_ELEVENLABS, label="ElevenLabs Agents"
@@ -251,7 +257,7 @@ def _provider_schema(
     is_gemini = provider == PROVIDER_GEMINI
     is_nova = provider == PROVIDER_NOVA
     is_elevenlabs = provider == PROVIDER_ELEVENLABS
-    is_qwen = provider == PROVIDER_QWEN
+    is_qwen = provider in (PROVIDER_QWEN, PROVIDER_QWEN_CN)
     is_openai = provider == PROVIDER_OPENAI
     is_personaplex = provider == PROVIDER_PERSONAPLEX
     models = (
@@ -551,6 +557,57 @@ def _provider_schema(
     return vol.Schema(fields)
 
 
+def _budget_defaults() -> dict[str, Any]:
+    """Return the default budget protection options."""
+    return {
+        CONF_FLOOR: DEFAULT_SILENCE_FLOOR,
+        **{f"price_{part}": 0 for part in PARTS},
+        **{
+            f"limit_{period}_{limit}": 0
+            for period in PERIODS
+            for limit in LIMITS
+        },
+    }
+
+
+def _budget_schema(current: dict[str, Any] | None = None) -> vol.Schema:
+    """Build the budget protection options form."""
+    values = _budget_defaults()
+    if current:
+        values.update({key: current[key] for key in values if key in current})
+    fields: dict[vol.Marker, Any] = {
+        vol.Required(CONF_FLOOR, default=values[CONF_FLOOR]): selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0, max=32767, step=1, mode=selector.NumberSelectorMode.BOX
+            )
+        )
+    }
+    for part in PARTS:
+        key = f"price_{part}"
+        fields[vol.Required(key, default=values[key])] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0,
+                max=1_000_000_000,
+                step=0.001,
+                mode=selector.NumberSelectorMode.BOX,
+                unit_of_measurement="CNY / 1M tokens",
+            )
+        )
+    for period in PERIODS:
+        for limit in LIMITS:
+            key = f"limit_{period}_{limit}"
+            fields[vol.Required(key, default=values[key])] = selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0,
+                    max=1_000_000_000,
+                    step=1 if limit == "tokens" else 0.001,
+                    mode=selector.NumberSelectorMode.BOX,
+                    unit_of_measurement="tokens" if limit == "tokens" else "CNY",
+                )
+            )
+    return vol.Schema(fields)
+
+
 def _strip_unsupported_settings(user_input: dict[str, Any]) -> dict[str, Any]:
     """Drop settings the selected model or Core does not support."""
     if not supports_affective_dialog(user_input.get(CONF_MODEL)):
@@ -791,6 +848,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             title = {
                 PROVIDER_OPENAI: "GPT Realtime",
                 PROVIDER_QWEN: "Qwen Realtime",
+                PROVIDER_QWEN_CN: "Qwen China",
                 PROVIDER_NOVA: "Amazon Nova Sonic",
                 PROVIDER_PERSONAPLEX: "PersonaPlex",
             }.get(selected_provider, "Gemini Live")
@@ -802,6 +860,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
                 "provider": {
                     PROVIDER_OPENAI: "OpenAI",
                     PROVIDER_QWEN: "QwenCloud",
+                    PROVIDER_QWEN_CN: "Qwen China",
                     PROVIDER_NOVA: "Amazon Nova (Bedrock)",
                     PROVIDER_PERSONAPLEX: "fal.ai PersonaPlex",
                 }.get(selected_provider, "Google Gemini")
@@ -857,24 +916,64 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
         """Update the provider's connection and response settings."""
         config = {**self.config_entry.data, **self.config_entry.options}
         provider = _provider(config)
+        if provider in METER_PROVIDERS and user_input is None:
+            return self.async_show_menu(
+                step_id="init", menu_options=["basic", "budget"]
+            )
+        return await self.async_step_basic(user_input)
+
+    async def async_step_basic(self, user_input=None):
+        """Update the provider's connection and response settings."""
+        config = {**self.config_entry.data, **self.config_entry.options}
+        provider = _provider(config)
+        metered = provider in METER_PROVIDERS
+        step_id = "basic" if metered else "init"
         if provider == PROVIDER_ELEVENLABS:
             return await _async_elevenlabs_step(
                 self,
-                "init",
+                step_id,
                 user_input,
                 config,
                 self.config_entry.title,
                 lambda data: self.async_create_entry(title="", data=data),
             )
         if provider == PROVIDER_GEMINI:
-            if form := await self._async_gemini_form("init", user_input, config):
+            if form := await self._async_gemini_form(step_id, user_input, config):
                 return form
         if user_input is not None:
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
+            if metered:
+                return self.async_create_entry(
+                    title="", data={**self.config_entry.options, **user_input}
+                )
             return self.async_create_entry(title="", data=user_input)
         return self.async_show_form(
-            step_id="init",
+            step_id=step_id,
             data_schema=_provider_schema(provider, config, self.hass),
+        )
+
+    async def async_step_budget(self, user_input=None):
+        """Update usage prices, silence threshold, and token/cost limits."""
+        config = {**self.config_entry.data, **self.config_entry.options}
+        if user_input is not None:
+            defaults = _budget_defaults()
+            values = {
+                **defaults,
+                **{key: user_input[key] for key in defaults if key in user_input},
+            }
+            if any(values[f"limit_{period}_cost"] for period in PERIODS) and not all(
+                values[f"price_{part}"] for part in PARTS
+            ):
+                return self.async_show_form(
+                    step_id="budget",
+                    data_schema=_budget_schema(values),
+                    errors={"base": "missing_prices"},
+                )
+            return self.async_create_entry(
+                title="", data={**self.config_entry.options, **values}
+            )
+        return self.async_show_form(
+            step_id="budget", data_schema=_budget_schema(config)
         )

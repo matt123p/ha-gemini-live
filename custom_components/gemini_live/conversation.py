@@ -56,6 +56,7 @@ from .const import (
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_TRANSCRIBE_ELEVENLABS,
@@ -64,6 +65,7 @@ from .const import (
     ELEVENLABS_SUPPORTED_LANGUAGES,
     ELEVENLABS_SYSTEM_INSTRUCTION,
     CONF_TRANSCRIBE_QWEN,
+    QWEN_CN_REALTIME_URL,
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
@@ -104,6 +106,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeConversationAgent,
         PROVIDER_QWEN: QwenRealtimeConversationAgent,
+        PROVIDER_QWEN_CN: QwenChinaConversationAgent,
         PROVIDER_NOVA: NovaBedrockConversationAgent,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsConversationAgent,
     }.get(provider, GeminiLiveConversationAgent)
@@ -708,6 +711,21 @@ class QwenRealtimeConversationAgent(LiveModelConversationAgent):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class QwenChinaConversationAgent(QwenRealtimeConversationAgent):
+    """Handle typed and voice-pipeline turns through China's Qwen endpoint."""
+
+    integration_name = "Qwen China"
+    conversation_event = "qwen_china_conversation_entry"
+    error_response = "Sorry, I could not get a response from Qwen China."
+
+    async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
+        return QwenRealtimeClient(
+            async_get_clientsession(self.hass),
+            api_key,
+            url=QWEN_CN_REALTIME_URL,
+        )
 
 
 class NovaBedrockConversationAgent(LiveModelConversationAgent):

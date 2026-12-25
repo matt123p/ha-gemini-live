@@ -81,6 +81,7 @@ from .const import (
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
+    PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_TRANSCRIBE_ELEVENLABS,
@@ -89,6 +90,7 @@ from .const import (
     ELEVENLABS_SUPPORTED_LANGUAGES,
     ELEVENLABS_SYSTEM_INSTRUCTION,
     CONF_TRANSCRIBE_QWEN,
+    QWEN_CN_REALTIME_URL,
     QWEN_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
@@ -572,6 +574,7 @@ async def async_setup_entry(
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeSTT,
         PROVIDER_QWEN: QwenRealtimeSTT,
+        PROVIDER_QWEN_CN: QwenChinaSTT,
         PROVIDER_NOVA: NovaBedrockSTT,
         PROVIDER_ELEVENLABS: ElevenLabsAgentsSTT,
     }.get(provider, GeminiLiveSTT)
@@ -1003,7 +1006,9 @@ class LiveModelSTT(SpeechToTextEntity):
 
                     if audio_sent:
                         _LOGGER.debug("[turn=%s] signalling audio stream end", turn_id)
-                        await session.end_audio()
+                        if await session.end_audio() is False:
+                            audio_sent = False
+                            session_manager.complete_conversation(conversation_id)
                 except asyncio.CancelledError:
                     _LOGGER.warning(
                         "[turn=%s] audio sender cancelled (response_started=%s)",
@@ -1852,6 +1857,19 @@ class QwenRealtimeSTT(LiveModelSTT):
 
     async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
         return QwenRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class QwenChinaSTT(QwenRealtimeSTT):
+    """Stream native PCM audio through the China mainland Qwen endpoint."""
+
+    integration_name = "Qwen China"
+
+    async def _async_create_client(self, api_key: str) -> QwenRealtimeClient:
+        return QwenRealtimeClient(
+            async_get_clientsession(self.hass),
+            api_key,
+            url=QWEN_CN_REALTIME_URL,
+        )
 
 
 class NovaBedrockSTT(LiveModelSTT):

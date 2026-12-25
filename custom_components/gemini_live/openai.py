@@ -11,6 +11,7 @@ from typing import Any
 from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
 
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
+from .meter import Tracker
 from .utils import resample_16k_to_24k
 
 _REALTIME_URL = "wss://api.openai.com/v1/realtime"
@@ -102,7 +103,7 @@ class _OpenAIConnect:
             await self._session.async_close()
 
 
-class OpenAIRealtimeSession:
+class OpenAIRealtimeSession(Tracker):
     """Translate OpenAI client/server events to the neutral contract."""
 
     def __init__(
@@ -175,6 +176,7 @@ class OpenAIRealtimeSession:
                 raise _error_from_event(event)
 
     async def send_audio(self, audio: bytes) -> None:
+        self.ensure_budget()
         await self._send({
             "type": "input_audio_buffer.append",
             "audio": base64.b64encode(resample_16k_to_24k(audio)).decode("ascii"),
@@ -186,10 +188,13 @@ class OpenAIRealtimeSession:
             # enabled; the input stream simply stays open until it ends.
             return
 
+        self.ensure_budget()
         await self._send({"type": "input_audio_buffer.commit"})
+        self.begin()
         await self._send({"type": "response.create"})
 
     async def send_text(self, text: str) -> None:
+        self.ensure_budget()
         await self._send({
             "type": "conversation.item.create",
             "item": {
@@ -198,9 +203,12 @@ class OpenAIRealtimeSession:
                 "content": [{"type": "input_text", "text": text}],
             },
         })
+        self.begin()
         await self._send({"type": "response.create"})
 
     async def send_tool_responses(self, responses: list[LiveToolResponse]) -> None:
+        if responses:
+            self.ensure_budget()
         for result in responses:
             await self._send({
                 "type": "conversation.item.create",
@@ -210,12 +218,15 @@ class OpenAIRealtimeSession:
                     "output": json.dumps(result.response, separators=(",", ":")),
                 },
             })
-        await self._send({"type": "response.create"})
+        if responses:
+            self.begin()
+            await self._send({"type": "response.create"})
 
     async def receive(self) -> AsyncIterator[LiveEvent]:
         interruption_active = False
         while True:
             event = await self._receive_event()
+            self.observe(event)
             event_type = event.get("type")
             if event_type == "error":
                 raise _error_from_event(event)
@@ -282,6 +293,8 @@ class OpenAIRealtimeSession:
             await self._ws.close()
 
     async def _send(self, event: dict[str, Any]) -> None:
+        if event.get("type") == "response.create":
+            self.ensure_budget()
         await self._ws.send_json(event)
 
     async def _receive_event(self) -> dict[str, Any]:
