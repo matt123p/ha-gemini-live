@@ -34,6 +34,16 @@ in [PR #27](https://github.com/matt123p/ha-gemini-live/pull/27).
 
 ### Other changes
 
+- Added **Qwen China** as a new provider. It uses the China mainland Qwen
+  Omni Realtime endpoint (Beijing region) from the Alibaba Cloud console,
+  while the existing QwenCloud provider keeps using the international
+  endpoint. Models, voices, tool calling, barge-in, and transcripts work the
+  same on both. Existing Qwen entries are unaffected.
+
+- Added Simplified Chinese (`zh-Hans`) and Traditional Chinese (`zh-Hant`)
+  translations for the config flow, options flow, error messages, and repair
+  issues.
+
 - Strengthened the prompt and `keep_listening` tool description for conditional
   follow-ups. The assistant is now instructed to clarify ambiguous requests
   and call `keep_listening` before speaking whenever it expects a reply.

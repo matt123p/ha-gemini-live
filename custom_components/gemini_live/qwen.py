@@ -2,6 +2,9 @@
 
 Protocol: https://docs.qwencloud.com/api-reference/real-time-multimodal/client-events
 Audio is raw mono PCM16: 16 kHz input, 24 kHz output.
+
+The same adapter serves the international QwenCloud endpoint and the China
+mainland endpoint; they differ only in the WebSocket URL.
 """
 
 from __future__ import annotations
@@ -27,30 +30,41 @@ class QwenRealtimeError(Exception):
 class QwenRealtimeClient:
     """Create configured sessions using Home Assistant's HTTP session."""
 
-    def __init__(self, session: ClientSession, api_key: str) -> None:
+    def __init__(
+        self,
+        session: ClientSession,
+        api_key: str,
+        url: str = QWEN_REALTIME_URL,
+    ) -> None:
         self._session = session
         self._api_key = api_key
+        self._url = url
 
     def connect(self, config: LiveConfig) -> _QwenConnect:
         if not qwen_supports_tools(config.model):
             raise QwenRealtimeError(
                 "Unsupported Qwen model: select a function-calling Omni Realtime model"
             )
-        return _QwenConnect(self._session, self._api_key, config)
+        return _QwenConnect(self._session, self._api_key, self._url, config)
 
 
 class _QwenConnect:
     def __init__(
-        self, http_session: ClientSession, api_key: str, config: LiveConfig
+        self,
+        http_session: ClientSession,
+        api_key: str,
+        url: str,
+        config: LiveConfig,
     ) -> None:
         self._http_session = http_session
         self._api_key = api_key
+        self._url = url
         self._config = config
         self._session: QwenRealtimeSession | None = None
 
     async def __aenter__(self) -> QwenRealtimeSession:
         websocket = await self._http_session.ws_connect(
-            QWEN_REALTIME_URL,
+            self._url,
             params={"model": self._config.model},
             headers={"Authorization": f"Bearer {self._api_key}"},
             heartbeat=20,
