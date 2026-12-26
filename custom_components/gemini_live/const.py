@@ -18,6 +18,14 @@ CONF_ENABLE_SOUND_RESPONSES = "enable_sound_responses"
 CONF_FOLLOW_UP_ONLY_AFTER_QUESTION = "follow_up_only_after_question"
 CONF_THINKING_LEVEL = "thinking_level"
 CONF_SUPPORT_BARGE_IN = "support_barge_in"
+CONF_LIVE_BACKEND_MODEL = "live_backend_model"
+CONF_LIVE_BACKEND_INSTRUCTIONS = "live_backend_instructions"
+CONF_LIVE_REASONING_EFFORT = "live_reasoning_effort"
+CONF_LIVE_SPEECH_EAGERNESS = "live_speech_eagerness"
+CONF_LIVE_WEB_SEARCH = "live_web_search"
+CONF_LIVE_FOLLOW_UP_TIMEOUT = "live_follow_up_timeout"
+CONF_LIVE_CONTEXT_EXPIRY = "live_context_expiry"
+CONF_TRANSCRIBE_OPENAI_LIVE = "transcribe_openai_live"
 CONF_AFFECTIVE_DIALOG = "affective_dialog"
 CONF_RESPONSE_TIMEOUT = "response_timeout"
 CONF_FOLLOW_UP_SENSITIVITY = "follow_up_sensitivity"
@@ -39,6 +47,19 @@ MIN_RESPONSE_TIMEOUT = 15
 MAX_RESPONSE_TIMEOUT = 120
 PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
+PROVIDER_OPENAI_LIVE = "openai_live"
+OPENAI_LIVE_CLIENT_KEY = "openai_live_client"
+OPENAI_LIVE_MODEL = "gpt-live-1.2"
+OPENAI_LIVE_BACKEND_MODEL = "gpt-6-luna"
+OPENAI_LIVE_FOLLOW_UP_TIMEOUT = 9
+OPENAI_LIVE_CONTEXT_EXPIRY = 900
+OPENAI_LIVE_VOICES = (
+    "marin", "yomna", "nader", "pearl", "quartz", "ripple", "halo", "vesper",
+    "aabha", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon",
+    "delta", "cinder", "calandria", "compas", "hornero", "luciernaga", "destello",
+    "senda", "lino", "nuri", "juni", "flitz", "brise", "sillage", "nira",
+    "harema", "shida", "noeul", "sandeul", "bailin", "tanyang", "yaz", "orkun",
+)
 PROVIDER_PERSONAPLEX = "personaplex"
 PROVIDER_QWEN = "qwen"
 PROVIDER_QWEN_CN = "qwen_cn"
@@ -140,6 +161,11 @@ OPENAI_SYSTEM_INSTRUCTION = (
     "Include necessary context, clarification, or a brief follow-up question, but "
     "avoid unnecessary background, repetition, and conversational filler. Give "
     "more detail when the user asks for it or when the task genuinely needs it."
+)
+OPENAI_LIVE_SYSTEM_INSTRUCTION = (
+    "You are a Home Assistant voice assistant. Speak in the user's language. "
+    "Give a concise, natural spoken reply and ask a question only when you need "
+    "more information. Lead with the answer or the confirmed outcome."
 )
 
 ELEVENLABS_SYSTEM_INSTRUCTION = (

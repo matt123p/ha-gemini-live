@@ -5,8 +5,8 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-import voluptuous as vol
 from homeassistant.const import CONF_LLM_HASS_API
+import voluptuous as vol
 from gemini_live.config_flow import (
     GeminiLiveConfigFlow,
     GeminiLiveOptionsFlowHandler,

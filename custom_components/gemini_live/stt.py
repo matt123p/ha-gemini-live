@@ -46,6 +46,7 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_FOLLOW_UP_SENSITIVITY,
+    CONF_LIVE_FOLLOW_UP_TIMEOUT,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -55,6 +56,7 @@ from .const import (
     CONF_THINKING_LEVEL,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
+    CONF_TRANSCRIBE_OPENAI_LIVE,
     CONF_TRANSCRIBE_NOVA,
     CONF_VOICE,
     CONF_SPEECH_LANGUAGE,
@@ -79,9 +81,13 @@ from .const import (
     GEMINI_TURN_STORE_KEY,
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
+    OPENAI_LIVE_CLIENT_KEY,
+    OPENAI_LIVE_FOLLOW_UP_TIMEOUT,
+    OPENAI_LIVE_SYSTEM_INSTRUCTION,
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_QWEN,
     PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
@@ -97,6 +103,7 @@ from .const import (
     SUPPORTED_LANGUAGES,
 )
 from .openai import OpenAIRealtimeClient
+from .openai_live import OpenAILiveClient, voice_history_key
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
@@ -113,7 +120,7 @@ from .runtime import (
     TextStream,
     active_pipeline_context,
 )
-from .speech_gate import SpeechCalibration, SpeechGate
+from .speech_gate import SpeechCalibration, SpeechGate, SpeechProfile
 from .meter import BudgetExceeded
 from .utils import set_detailed_logging
 
@@ -576,6 +583,7 @@ async def async_setup_entry(
     provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeSTT,
+        PROVIDER_OPENAI_LIVE: GPTLiveSTT,
         PROVIDER_QWEN: QwenRealtimeSTT,
         PROVIDER_QWEN_CN: QwenChinaSTT,
         PROVIDER_NOVA: NovaBedrockSTT,
@@ -606,6 +614,7 @@ class LiveModelSTT(SpeechToTextEntity):
     default_system_instruction = DEFAULT_SYSTEM_INSTRUCTION
     supported_language_codes = SUPPORTED_LANGUAGES
     supports_search_grounding = False
+    uses_openai_live = False
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
@@ -723,6 +732,7 @@ class LiveModelSTT(SpeechToTextEntity):
         only_after_question = follow_up_only_after_question(config)
         calibration = None
         gate = None
+        api_prompt = ""
         sensitivity = config.get(CONF_FOLLOW_UP_SENSITIVITY, DEFAULT_FOLLOW_UP_SENSITIVITY)
         if sensitivity != "off":
             if profile is None:
@@ -794,6 +804,8 @@ class LiveModelSTT(SpeechToTextEntity):
                 encourage_web_search,
                 native_search_grounding=True,
             )
+        if self.uses_openai_live:
+            system_instruction = api_prompt
         system_instruction = _add_end_conversation_instruction(
             system_instruction,
             enable_sound_responses=sound_responses_enabled,
@@ -830,7 +842,14 @@ class LiveModelSTT(SpeechToTextEntity):
             voice=voice,
             speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
-            system_instruction=system_instruction,
+            system_instruction=(
+                custom_instruction or self.default_system_instruction
+                if self.uses_openai_live else system_instruction
+            ),
+            backend_context=system_instruction if self.uses_openai_live else "",
+            history_key=voice_history_key(
+                conversation_id, device_id, getattr(pipeline_context, "user_id", None)
+            ) if self.uses_openai_live else None,
             tools=live_tools,
             transcribe_output=transcribe_output,
             support_barge_in=support_barge_in,
@@ -890,9 +909,10 @@ class LiveModelSTT(SpeechToTextEntity):
             if support_barge_in
             else OPTIMAL_STREAM_CHUNK_SIZE
         )
+        await_turn_completion = only_after_question or self.uses_openai_live
         response_audio_stream = AudioStream(
             lambda: session_manager.cancel_conversation(self.hass, conversation_id),
-            pause_before_consumer=not (transcribe_output or only_after_question),
+            pause_before_consumer=not (transcribe_output or await_turn_completion),
         )
         response_text_stream = TextStream() if transcribe_output else None
 
@@ -906,7 +926,7 @@ class LiveModelSTT(SpeechToTextEntity):
         # Without transcription, stream only the existing unique TTS key. Pad
         # it past Assist's 60-character threshold so playback can start now.
         handoff_stream = response_text_stream
-        if only_after_question and not transcribe_output:
+        if await_turn_completion and not transcribe_output:
             handoff_stream = TextStream()
             handoff_stream.add_chunk(fallback_user_text.ljust(61))
 
@@ -934,6 +954,42 @@ class LiveModelSTT(SpeechToTextEntity):
                 turn_id,
             )
             return SpeechResult(fallback_user_text, SpeechResultState.SUCCESS)
+
+        if self.uses_openai_live:
+            # Keep HA's external VAD and buffer the onset locally so dead air
+            # after waking or after a reply never opens a billed session.
+            onset_gate = gate or SpeechGate(0.1)
+            incoming = aiter(stream)
+            first_chunk = True
+            onset = b""
+            try:
+                timeout = (
+                    config.get(CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT)
+                    if profile is not None else response_inactivity_timeout
+                )
+                async with asyncio.timeout(timeout):
+                    async for chunk in incoming:
+                        if not chunk:
+                            continue
+                        if first_chunk:
+                            first_chunk = False
+                            if chunk.startswith(b"RIFF") and (offset := chunk.find(b"data")) != -1:
+                                chunk = chunk[offset + 8:]
+                        if onset := onset_gate.feed(chunk):
+                            break
+            except TimeoutError:
+                return silent_success()
+            if not onset:
+                return silent_success()
+
+            async def with_onset():
+                yield onset
+                async for chunk in incoming:
+                    yield chunk
+
+            stream = with_onset()
+            gate = None
+            last_response_activity = time.monotonic()
 
         _LOGGER.warning(
             "[turn=%s] acquiring live-model session conversation=%s",
@@ -1427,6 +1483,8 @@ class LiveModelSTT(SpeechToTextEntity):
                         turn_profile.speech,
                         turn_profile.noise,
                     )
+                elif self.uses_openai_live:
+                    turn_profile = profile or SpeechProfile(device_id, 0, 0)
                 turn_store.add_voice_turn(
                     PipelineTurn(
                         conversation_id=conversation_id,
@@ -1596,6 +1654,10 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
                 response_audio_stream.finish()
                 if handoff_stream is not None:
+                    if self.uses_openai_live and first_audio.is_set() and not handoff_stream.text:
+                        # TTS matches the streamed text, including when native
+                        # audio arrived without optional transcript deltas.
+                        handoff_stream.add_chunk(fallback_user_text)
                     handoff_stream.finish()
                 _LOGGER.warning(
                     "[turn=%s] session tasks complete send_done=%s receive_done=%s audio_sent=%s replied=%s",
@@ -1633,6 +1695,10 @@ class LiveModelSTT(SpeechToTextEntity):
                 input_transcript or fallback_user_text,
                 SpeechResultState.SUCCESS,
             )
+        if self.uses_openai_live:
+            # A transcript without a native reply must not fall through to
+            # typed chat, which could retry an action already performed.
+            return silent_success()
         if not final_text:
             return silent_success()
 
@@ -1881,6 +1947,23 @@ class GPTRealtimeSTT(LiveModelSTT):
     def _api_error_message(exc: BaseException) -> str | None:
         """Return OpenAI billing errors that the user can resolve."""
         return _user_visible_api_error(exc)
+
+
+class GPTLiveSTT(LiveModelSTT):
+    """Stream native audio through the dedicated OpenAI Live endpoint."""
+
+    integration_name = "GPT Live"
+    uses_openai_live = True
+    transcribe_config_key = CONF_TRANSCRIBE_OPENAI_LIVE
+    default_transcribe = False
+    default_system_instruction = OPENAI_LIVE_SYSTEM_INSTRUCTION
+
+    def _effective_support_barge_in(self) -> bool:
+        # A standard Assist turn keeps Core's end-of-command VAD.
+        return False
+
+    async def _async_create_client(self, api_key: str) -> OpenAILiveClient:
+        return self.hass.data[self.integration_domain][self.entry.entry_id][OPENAI_LIVE_CLIENT_KEY]
 
 
 class QwenRealtimeSTT(LiveModelSTT):

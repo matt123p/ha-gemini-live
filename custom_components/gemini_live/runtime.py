@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import logging
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -33,6 +34,7 @@ AUDIO_STREAM_MAX_BUFFER_BYTES = 6400
 # close handshake. A follow-up turn of the same conversation waits for that
 # close, so it must be bounded or the next question hangs indefinitely.
 SESSION_CLOSE_TIMEOUT = 3.0
+TURN_SCOPED_SESSION_TIMEOUT = 120.0
 
 
 @dataclass(slots=True)
@@ -323,10 +325,14 @@ class _LiveConnection:
 class LiveSessionManager:
     """Own one live-model connection per Home Assistant conversation."""
 
-    def __init__(self, meter: UsageMeter | None = None) -> None:
+    def __init__(
+        self, meter: UsageMeter | None = None, *, close_after_turn: bool = False
+    ) -> None:
         """Initialize the manager."""
         self.meter = meter
+        self.close_after_turn = close_after_turn
         self._connections: dict[str, _LiveConnection] = {}
+        self._closed_turn_profiles: dict[str, tuple[float, SpeechProfile]] = {}
         self._completed_conversations: set[str] = set()
         self._sessions_to_retire: set[str] = set()
         self._listen_requested: set[str] = set()
@@ -386,7 +392,12 @@ class LiveSessionManager:
                 self._active_turn_tasks[conversation_id] = current_task
             turn = MeteredTurn(connection.session, self.meter) if self.meter else None
             try:
-                yield turn or connection.session
+                # Bound the paid session even if activity keeps resetting
+                # the inactivity timeout or a local tool never returns.
+                async with asyncio.timeout(
+                    TURN_SCOPED_SESSION_TIMEOUT if self.close_after_turn else None
+                ):
+                    yield turn or connection.session
             except BudgetExceeded:
                 self.complete_conversation(conversation_id)
                 raise
@@ -394,7 +405,7 @@ class LiveSessionManager:
                 # Barge-in listeners outlive the model's response. Stopping
                 # that idle listener for the next pipeline must preserve the
                 # session and its conversation history.
-                if not connection.turn_complete:
+                if not self.close_after_turn and not connection.turn_complete:
                     await self._async_close(conversation_id, connection)
                 raise
             except Exception:
@@ -406,7 +417,8 @@ class LiveSessionManager:
                 if self._active_turn_tasks.get(conversation_id) is current_task:
                     self._active_turn_tasks.pop(conversation_id, None)
                 if (
-                    conversation_id in self._completed_conversations
+                    self.close_after_turn
+                    or conversation_id in self._completed_conversations
                     or conversation_id in self._sessions_to_retire
                 ):
                     await self._async_close(conversation_id, connection)
@@ -414,10 +426,16 @@ class LiveSessionManager:
 
     async def async_close_all(self) -> None:
         """Close every open Live connection."""
+        if self.close_after_turn:
+            await asyncio.gather(*(
+                self._async_cancel_active_turn(conversation_id)
+                for conversation_id in tuple(self._active_turn_tasks)
+            ))
         for conversation_id, connection in list(self._connections.items()):
             await self._async_close(conversation_id, connection)
         self._completed_conversations.clear()
         self._sessions_to_retire.clear()
+        self._closed_turn_profiles.clear()
 
     def complete_conversation(self, conversation_id: str) -> None:
         """Mark a conversation complete and retire its session after the turn."""
@@ -428,15 +446,29 @@ class LiveSessionManager:
         self, conversation_id: str, profile: SpeechProfile | None
     ) -> None:
         """Arm only the next requested follow-up on this live connection."""
-        if connection := self._connections.get(conversation_id):
+        if self.close_after_turn:
+            self._closed_turn_profiles.pop(conversation_id, None)
+            if profile:
+                if len(self._closed_turn_profiles) == TURN_STORE_LIMIT:
+                    self._closed_turn_profiles.pop(next(iter(self._closed_turn_profiles)))
+                self._closed_turn_profiles[conversation_id] = (
+                    monotonic() + HANDOFF_TIMEOUT, profile
+                )
+        elif connection := self._connections.get(conversation_id):
             connection.follow_up_profile = profile
 
     def follow_up_profile(
         self, conversation_id: str, device_id: str | None
     ) -> SpeechProfile | None:
         """Do not transfer microphone calibration between devices."""
-        connection = self._connections.get(conversation_id)
-        profile = connection.follow_up_profile if connection else None
+        if self.close_after_turn:
+            expires, profile = self._closed_turn_profiles.get(conversation_id, (0, None))
+            if monotonic() >= expires:
+                self._closed_turn_profiles.pop(conversation_id, None)
+                return None
+        else:
+            connection = self._connections.get(conversation_id)
+            profile = connection.follow_up_profile if connection else None
         return profile if profile and profile.device_id == device_id else None
 
     def retire_session(self, conversation_id: str) -> None:
@@ -548,6 +580,7 @@ class LiveSessionManager:
             self._completed_conversations.discard(conversation_id)
             self._sessions_to_retire.discard(conversation_id)
             self._listen_requested.discard(conversation_id)
+            self._closed_turn_profiles.pop(conversation_id, None)
 
     def _lock_for(self, conversation_id: str) -> asyncio.Lock:
         """Return the serialization lock for a conversation."""
@@ -629,10 +662,8 @@ def active_pipeline_context(
     older run is still active.
     """
     try:
-        from homeassistant.components.assist_pipeline.pipeline import (  # noqa: PLC0415
-            KEY_ASSIST_PIPELINE,
-            PipelineEventType,
-        )
+        from homeassistant.components.assist_pipeline import PipelineEventType  # noqa: PLC0415
+        from homeassistant.components.assist_pipeline.pipeline import KEY_ASSIST_PIPELINE  # noqa: PLC0415
 
         pipeline_data = hass.data[KEY_ASSIST_PIPELINE]
         candidates: list[tuple[str, str, str | None, Context | None]] = []

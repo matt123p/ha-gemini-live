@@ -31,6 +31,8 @@ class LiveConfig:
     thinking_level: str | None = None
     speech_language: str = ""
     use_extended_voices: bool = False
+    backend_context: str = ""
+    history_key: tuple[str, str, str | None] | None = None
 
 
 @dataclass(slots=True)

@@ -24,6 +24,7 @@ from .const import (
     CONF_AFFECTIVE_DIALOG,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
+    CONF_LIVE_FOLLOW_UP_TIMEOUT,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -53,9 +54,13 @@ from .const import (
     GEMINI_TURN_STORE_KEY,
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
+    OPENAI_LIVE_CLIENT_KEY,
+    OPENAI_LIVE_FOLLOW_UP_TIMEOUT,
+    OPENAI_LIVE_SYSTEM_INSTRUCTION,
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_QWEN,
     PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
@@ -86,6 +91,7 @@ from .stt import (
     _validate_tool_results,
 )
 from .openai import OpenAIRealtimeClient
+from .openai_live import OpenAILiveClient
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
@@ -107,6 +113,7 @@ async def async_setup_entry(
     provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeConversationAgent,
+        PROVIDER_OPENAI_LIVE: GPTLiveConversationAgent,
         PROVIDER_QWEN: QwenRealtimeConversationAgent,
         PROVIDER_QWEN_CN: QwenChinaConversationAgent,
         PROVIDER_NOVA: NovaBedrockConversationAgent,
@@ -135,6 +142,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
     error_response = "Sorry, I could not get a response from the live model."
     supported_language_codes = SUPPORTED_LANGUAGES
     supports_search_grounding = False
+    uses_openai_live = False
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Initialize the agent."""
@@ -208,6 +216,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
             )
         system_instruction = custom_instruction or self.default_system_instruction
+        if self.uses_openai_live:
+            system_instruction = ""
 
         api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
         if not api_ids:
@@ -234,7 +244,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 self.hass, api_ids, llm_context
             )
             api_prompt = llm_api.api_prompt
-            if custom_instruction:
+            if self.uses_openai_live:
+                system_instruction = api_prompt
+            elif custom_instruction:
                 system_instruction = f"{custom_instruction}\n\n{api_prompt}"
             else:
                 system_instruction = (
@@ -326,7 +338,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             voice=voice,
             speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
-            system_instruction=system_instruction,
+            system_instruction=(
+                config.get(CONF_SYSTEM_INSTRUCTION) or self.default_system_instruction
+                if self.uses_openai_live else system_instruction
+            ),
+            backend_context=system_instruction if self.uses_openai_live else "",
+            history_key=(
+                ("chat", conversation_id, user_input.context.user_id)
+                if self.uses_openai_live else None
+            ),
             tools=live_tools,
             transcribe_output=True,
             affective_dialog=bool(
@@ -656,6 +676,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 {**self.entry.data, **self.entry.options}
             ),
         )
+        if self.uses_openai_live:
+            config = {**self.entry.data, **self.entry.options}
+            keep_listening = keep_listening and bool(
+                config.get(CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT)
+            )
         if keep_listening and voice_turn and voice_turn.speech_profile:
             session_manager.set_follow_up_profile(conversation_id, voice_turn.speech_profile)
         return conversation.ConversationResult(
@@ -700,6 +725,19 @@ class GPTRealtimeConversationAgent(LiveModelConversationAgent):
     async def _async_create_client(self, api_key: str) -> OpenAIRealtimeClient:
         """Create an OpenAI Realtime WebSocket client."""
         return OpenAIRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class GPTLiveConversationAgent(LiveModelConversationAgent):
+    """Handle Assist handoffs and typed input through OpenAI Live."""
+
+    integration_name = "GPT Live"
+    conversation_event = "gpt_live_conversation_entry"
+    uses_openai_live = True
+    default_system_instruction = OPENAI_LIVE_SYSTEM_INSTRUCTION
+    error_response = "Sorry, I could not get a response from GPT Live."
+
+    async def _async_create_client(self, api_key: str) -> OpenAILiveClient:
+        return self.hass.data[self.integration_domain][self.entry.entry_id][OPENAI_LIVE_CLIENT_KEY]
 
 
 class QwenRealtimeConversationAgent(LiveModelConversationAgent):

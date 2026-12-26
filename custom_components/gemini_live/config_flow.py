@@ -29,6 +29,13 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_FOLLOW_UP_SENSITIVITY,
+    CONF_LIVE_BACKEND_INSTRUCTIONS,
+    CONF_LIVE_BACKEND_MODEL,
+    CONF_LIVE_CONTEXT_EXPIRY,
+    CONF_LIVE_FOLLOW_UP_TIMEOUT,
+    CONF_LIVE_REASONING_EFFORT,
+    CONF_LIVE_SPEECH_EAGERNESS,
+    CONF_LIVE_WEB_SEARCH,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -39,6 +46,7 @@ from .const import (
     CONF_THINKING_LEVEL,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
+    CONF_TRANSCRIBE_OPENAI_LIVE,
     CONF_TRANSCRIBE_NOVA,
     CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
@@ -68,6 +76,11 @@ from .const import (
     OPENAI_AVAILABLE_VOICES_INFO,
     OPENAI_DEFAULT_MODEL,
     OPENAI_DEFAULT_VOICE,
+    OPENAI_LIVE_BACKEND_MODEL,
+    OPENAI_LIVE_CONTEXT_EXPIRY,
+    OPENAI_LIVE_FOLLOW_UP_TIMEOUT,
+    OPENAI_LIVE_MODEL,
+    OPENAI_LIVE_VOICES,
     PERSONAPLEX_AVAILABLE_MODELS,
     PERSONAPLEX_AVAILABLE_VOICES_INFO,
     PERSONAPLEX_DEFAULT_MODEL,
@@ -88,6 +101,7 @@ from .const import (
     QWEN_DEFAULT_VOICE,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_NOVA,
     PROVIDER_PERSONAPLEX,
     SPEECH_LANGUAGE_MODELS,
@@ -122,7 +136,8 @@ PROVIDER_SELECTOR = selector.SelectSelector(
     selector.SelectSelectorConfig(
         options=[
             selector.SelectOptionDict(value=PROVIDER_GEMINI, label="Google Gemini"),
-            selector.SelectOptionDict(value=PROVIDER_OPENAI, label="OpenAI"),
+            selector.SelectOptionDict(value=PROVIDER_OPENAI, label="OpenAI GPT Realtime"),
+            selector.SelectOptionDict(value=PROVIDER_OPENAI_LIVE, label="OpenAI GPT Live"),
             selector.SelectOptionDict(value=PROVIDER_QWEN, label="QwenCloud"),
             selector.SelectOptionDict(value=PROVIDER_QWEN_CN, label="Qwen China"),
             selector.SelectOptionDict(value=PROVIDER_NOVA, label="Amazon Nova (Bedrock)"),
@@ -258,6 +273,7 @@ def _provider_schema(
     is_elevenlabs = provider == PROVIDER_ELEVENLABS
     is_qwen = provider in (PROVIDER_QWEN, PROVIDER_QWEN_CN)
     is_openai = provider == PROVIDER_OPENAI
+    is_openai_live = provider == PROVIDER_OPENAI_LIVE
     is_personaplex = provider == PROVIDER_PERSONAPLEX
     models = (
         QWEN_AVAILABLE_MODELS
@@ -294,6 +310,11 @@ def _provider_schema(
     if is_qwen:
         default_voice = QWEN_DEFAULT_VOICE
         voice_selector = _model_selector(QWEN_AVAILABLE_VOICES)
+    if is_openai_live:
+        models = [OPENAI_LIVE_MODEL]
+        default_model = OPENAI_LIVE_MODEL
+        default_voice = OPENAI_DEFAULT_VOICE
+        voice_selector = _model_selector(list(OPENAI_LIVE_VOICES), custom_value=True)
     if is_elevenlabs:
         models = ELEVENLABS_AVAILABLE_MODELS
         default_model = ELEVENLABS_DEFAULT_MODEL
@@ -319,6 +340,8 @@ def _provider_schema(
         if is_qwen
         else CONF_TRANSCRIBE_GPT
         if is_openai
+        else CONF_TRANSCRIBE_OPENAI_LIVE
+        if is_openai_live
         else CONF_TRANSCRIBE_NOVA
         if is_nova
         else CONF_TRANSCRIBE_GEMINI
@@ -465,7 +488,7 @@ def _provider_schema(
             )
         ),
     }
-    if not is_personaplex:
+    if not is_personaplex and not is_openai_live:
         fields[
             vol.Optional(
                 CONF_ENABLE_SOUND_RESPONSES,
@@ -474,6 +497,7 @@ def _provider_schema(
                 ),
             )
         ] = selector.BooleanSelector()
+    if not is_personaplex:
         fields[
             vol.Optional(
                 CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
@@ -525,7 +549,46 @@ def _provider_schema(
                 ),
             )
         ] = selector.BooleanSelector()
-    if not is_personaplex and not is_elevenlabs and supports_tts_interruption():
+    if is_openai_live:
+        fields |= {
+            vol.Required(
+                CONF_LIVE_BACKEND_MODEL,
+                default=current.get(CONF_LIVE_BACKEND_MODEL, OPENAI_LIVE_BACKEND_MODEL),
+            ): str,
+            vol.Optional(
+                CONF_LIVE_BACKEND_INSTRUCTIONS,
+                default=current.get(CONF_LIVE_BACKEND_INSTRUCTIONS, ""),
+            ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            vol.Optional(
+                CONF_LIVE_REASONING_EFFORT,
+                default=current.get(CONF_LIVE_REASONING_EFFORT, ""),
+            ): selector.SelectSelector(selector.SelectSelectorConfig(options=[
+                selector.SelectOptionDict(value="", label="Use backend model default"),
+                *(
+                    selector.SelectOptionDict(value=effort, label=effort.title())
+                    for effort in ("none", "minimal", "low", "medium", "high", "xhigh")
+                ),
+            ])),
+            vol.Optional(
+                CONF_LIVE_SPEECH_EAGERNESS,
+                default=current.get(CONF_LIVE_SPEECH_EAGERNESS, "medium"),
+            ): _model_selector(["low", "medium", "high"]),
+            vol.Optional(
+                CONF_LIVE_WEB_SEARCH, default=current.get(CONF_LIVE_WEB_SEARCH, False)
+            ): selector.BooleanSelector(),
+        }
+        for key, default, maximum in (
+            (CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT, 30),
+            (CONF_LIVE_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY, 3600),
+        ):
+            fields[vol.Optional(key, default=current.get(key, default))] = (
+                selector.NumberSelector(selector.NumberSelectorConfig(
+                    min=0, max=maximum, step=1,
+                    mode=selector.NumberSelectorMode.BOX,
+                    unit_of_measurement="seconds",
+                ))
+            )
+    if not (is_personaplex or is_elevenlabs or is_openai_live) and supports_tts_interruption():
         # Barge-in needs Core's complete TTS interruption path. When the
         # installed Core cannot propagate interruptions, the setting cannot do
         # anything, so it is hidden entirely and never blocks setup.
@@ -807,6 +870,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
             title = {
                 PROVIDER_OPENAI: "GPT Realtime",
+                PROVIDER_OPENAI_LIVE: "GPT Live",
                 PROVIDER_QWEN: "Qwen Realtime",
                 PROVIDER_QWEN_CN: "Qwen China",
                 PROVIDER_NOVA: "Amazon Nova Sonic",
@@ -819,6 +883,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             description_placeholders={
                 "provider": {
                     PROVIDER_OPENAI: "OpenAI",
+                    PROVIDER_OPENAI_LIVE: "OpenAI GPT Live",
                     PROVIDER_QWEN: "QwenCloud",
                     PROVIDER_QWEN_CN: "Qwen China",
                     PROVIDER_NOVA: "Amazon Nova (Bedrock)",
@@ -879,7 +944,9 @@ def _usage_options(entry: config_entries.ConfigEntry) -> dict:
     )
 
 
-def _budget_schema(current: dict, currency: str, tokens: bool) -> vol.Schema:
+def _budget_schema(
+    current: dict, currency: str, tokens: bool, *, duration_billed: bool = False
+) -> vol.Schema:
     fields = {}
     for key in [
         *(f"limit_{period}_{metric}" for period in PERIODS for metric in LIMITS),
@@ -890,6 +957,8 @@ def _budget_schema(current: dict, currency: str, tokens: bool) -> vol.Schema:
         ):
             continue
         money = key in PRICE_KEYS or key.endswith("_cost")
+        if duration_billed and money:
+            continue
         fields[vol.Required(key, default=current.get(key, 0))] = (
             selector.NumberSelector(
                 selector.NumberSelectorConfig(
@@ -916,6 +985,7 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
         tokens = provider in (
             PROVIDER_GEMINI,
             PROVIDER_OPENAI,
+            PROVIDER_OPENAI_LIVE,
             PROVIDER_NOVA,
             PROVIDER_QWEN,
             PROVIDER_QWEN_CN,
@@ -940,7 +1010,10 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
                 )
         return self.async_show_form(
             step_id="budget",
-            data_schema=_budget_schema(current, self.hass.config.currency, tokens),
+            data_schema=_budget_schema(
+                current, self.hass.config.currency, tokens,
+                duration_billed=provider == PROVIDER_OPENAI_LIVE,
+            ),
             errors=errors,
         )
 

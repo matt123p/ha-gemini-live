@@ -30,6 +30,7 @@ from .const import (
     GEMINI_TURN_STORE_KEY,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_QWEN,
     PROVIDER_QWEN_CN,
     PROVIDER_NOVA,
@@ -81,6 +82,7 @@ async def async_setup_entry(
     provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeTTS,
+        PROVIDER_OPENAI_LIVE: GPTLiveTTS,
         PROVIDER_QWEN: QwenRealtimeTTS,
         PROVIDER_QWEN_CN: QwenChinaTTS,
         PROVIDER_NOVA: NovaBedrockTTS,
@@ -271,6 +273,12 @@ class GPTRealtimeTTS(GeminiLiveTTS):
     """Play native audio produced by the GPT Realtime turn."""
 
     integration_name = "GPT Realtime"
+
+
+class GPTLiveTTS(GeminiLiveTTS):
+    """Play native audio produced by the GPT Live turn."""
+
+    integration_name = "GPT Live"
 
 
 class QwenRealtimeTTS(GeminiLiveTTS):
