@@ -63,18 +63,83 @@ def streaming_wav_header(sample_rate: int = 16000) -> bytes:
 def resample_24k_to_16k(data: bytes) -> bytes:
     """Resample raw 16-bit signed PCM mono audio from 24kHz to 16kHz."""
     if np is not None:
-        return _resample_24k_to_16k_numpy(data)
+        decimator = _AntiAliasDecimator()
+        return decimator.process(data) + decimator.flush()
     return _resample_24k_to_16k_pure(data)
 
 
+# 24 kHz -> 16 kHz is upsampling by 2 then downsampling by 3. Without a low-pass
+# filter first, speech energy between 8 and 12 kHz (sibilants: "s", "sh", "t")
+# folds back below 8 kHz and is heard as hiss or fuzz. A Kaiser-windowed sinc
+# low-pass at 7.6 kHz removes it; the 1 ms group delay is compensated so the
+# output stays aligned with the input.
+_AA_TAPS_COUNT = 97
+_AA_DELAY = (_AA_TAPS_COUNT - 1) // 2
+_AA_TAPS = None
+
+
+def _aa_taps():
+    global _AA_TAPS
+    if _AA_TAPS is None:
+        cutoff = 7600 / 48000
+        n = np.arange(_AA_TAPS_COUNT) - _AA_DELAY
+        taps = 2 * cutoff * np.sinc(2 * cutoff * n) * np.kaiser(_AA_TAPS_COUNT, 8.0)
+        # Zero-stuffing halves the level, so the filter has a DC gain of 2.
+        _AA_TAPS = (taps / taps.sum() * 2).astype(np.float64)
+    return _AA_TAPS
+
+
+class _AntiAliasDecimator:
+    """Streaming 24 kHz -> 16 kHz conversion with an anti-aliasing filter."""
+
+    def __init__(self) -> None:
+        self._history = np.zeros(_AA_TAPS_COUNT - 1)
+        self._filtered = 0  # filter outputs produced so far
+        self._upsampled = 0  # upsampled input samples consumed so far
+        self._odd_byte = b""
+
+    def _run(self, upsampled, limit: int | None = None) -> bytes:
+        extended = np.concatenate((self._history, upsampled))
+        filtered = np.convolve(extended, _aa_taps(), mode="valid")
+        self._history = extended[-(_AA_TAPS_COUNT - 1) :]
+        index = self._filtered + np.arange(len(filtered)) - _AA_DELAY
+        self._filtered += len(filtered)
+        keep = (index >= 0) & (index % 3 == 0)
+        if limit is not None:
+            keep &= index < limit
+        out = np.clip(np.rint(filtered[keep]), -32768, 32767)
+        return out.astype("<i2").tobytes()
+
+    def process(self, data: bytes) -> bytes:
+        data = self._odd_byte + data
+        usable = len(data) - (len(data) % 2)
+        self._odd_byte = data[usable:]
+        if not usable:
+            return b""
+        samples = np.frombuffer(data[:usable], dtype="<i2").astype(np.float64)
+        upsampled = np.zeros(len(samples) * 2)
+        upsampled[0::2] = samples
+        self._upsampled += len(upsampled)
+        return self._run(upsampled)
+
+    def flush(self) -> bytes:
+        self._odd_byte = b""
+        if not self._upsampled:
+            return b""
+        return self._run(np.zeros(_AA_DELAY), limit=self._upsampled)
+
+
 class PCM24kTo16kStreamResampler:
-    """Preserve 24-to-16 kHz conversion phase across streaming chunks."""
+    """Preserve 24-to-16 kHz conversion state across streaming chunks."""
 
     def __init__(self) -> None:
         self._pending = b""
+        self._decimator = _AntiAliasDecimator() if np is not None else None
 
     def process(self, data: bytes) -> bytes:
-        """Convert complete three-sample groups and retain any partial group."""
+        """Convert the next chunk, keeping filter state between chunks."""
+        if self._decimator is not None:
+            return self._decimator.process(data)
         data = self._pending + data
         complete_bytes = len(data) // 6 * 6
         self._pending = data[complete_bytes:]
@@ -83,7 +148,11 @@ class PCM24kTo16kStreamResampler:
         return resample_24k_to_16k(data[:complete_bytes])
 
     def flush(self) -> bytes:
-        """Convert the final partial group at the end of the response."""
+        """Convert what is left at the end of the response."""
+        if self._decimator is not None:
+            out = self._decimator.flush()
+            self._decimator = _AntiAliasDecimator()
+            return out
         pending = self._pending
         self._pending = b""
         return resample_24k_to_16k(pending)
@@ -91,6 +160,8 @@ class PCM24kTo16kStreamResampler:
     def reset(self) -> None:
         """Discard conversion state belonging to an interrupted response."""
         self._pending = b""
+        if self._decimator is not None:
+            self._decimator = _AntiAliasDecimator()
 
 
 def resample_16k_to_24k(data: bytes) -> bytes:
