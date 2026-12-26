@@ -6,6 +6,7 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from typing import Any
+from uuid import uuid4
 import wave
 
 from homeassistant.components.tts import (
@@ -24,6 +25,21 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .compat import supports_tts_interruption
 from .const import (
+    ANNOUNCE_SYSTEM_INSTRUCTION,
+    ANNOUNCE_TIMEOUT_SECONDS,
+    CONF_API_KEY,
+    CONF_MODEL,
+    CONF_SPEECH_LANGUAGE,
+    CONF_THINKING_LEVEL,
+    CONF_USE_EXTENDED_VOICES,
+    CONF_VOICE,
+    DEFAULT_MODEL,
+    DEFAULT_THINKING_LEVEL,
+    DEFAULT_VOICE,
+    GEMINI_LIVE_TTS_PLACEHOLDER,
+    GEMINI_SESSION_MANAGER_KEY,
+    MINIMAL_THINKING_LEVEL,
+    MINIMAL_THINKING_MODELS,
     CONF_PROVIDER,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_SUPPORT_BARGE_IN,
@@ -42,8 +58,9 @@ from .const import (
     SUPPORTED_LANGUAGES,
 )
 from .device import entry_device_info
+from .live import LiveConfig
 from .runtime import AudioStream
-from .utils import pcm_to_wav, streaming_wav_header
+from .utils import PCM24kTo16kStreamResampler, pcm_to_wav, streaming_wav_header
 
 # Live providers produce 24 kHz, 16-bit mono PCM.
 NATIVE_AUDIO_SAMPLE_RATE = 24000
@@ -77,10 +94,15 @@ class GeminiLiveTTS(TextToSpeechEntity):
     stage of the same pipeline run.
 
     The conversation text is always delivered via the
-    `gemini_live_conversation_entry` event fired by conversation.py. If no
-    cached audio is available, a short silence lets the pipeline complete
-    cleanly.
+    `gemini_live_conversation_entry` event fired by conversation.py. Text that
+    has no live turn behind it (announcements, ``tts.speak``) is read out by a
+    short dedicated Gemini Live session in the configured voice. If that is not
+    possible, a short silence lets the pipeline complete cleanly.
     """
+
+    # Only the Gemini provider can read arbitrary text; the other realtime
+    # providers keep the silent fallback.
+    can_synthesize_text = True
 
     _attr_should_poll = False
     _attr_has_entity_name = True
@@ -150,6 +172,11 @@ class GeminiLiveTTS(TextToSpeechEntity):
         )
         if isinstance(audio, bytes):
             return "wav", audio
+
+        if self._should_synthesize(message):
+            chunks = [chunk async for chunk in self._async_synthesize(message)]
+            if chunks:
+                return "wav", pcm_to_wav(b"".join(chunks), self._synthesis_rate)
 
         _LOGGER.debug(
             "TTS: No cached audio found; returning silence so the pipeline can finish."
@@ -224,6 +251,17 @@ class GeminiLiveTTS(TextToSpeechEntity):
                     with suppress(asyncio.CancelledError):
                         await drain_task
                 return
+            if audio is None and self._should_synthesize(message):
+                yield streaming_wav_header(self._synthesis_rate)
+                spoken = False
+                async with aclosing(self._async_synthesize(message)) as chunks:
+                    async for chunk in chunks:
+                        spoken = True
+                        yield chunk
+                if not spoken:
+                    # One second of silence, so playback still starts and ends.
+                    yield b"\x00" * (self._synthesis_rate * 2)
+                return
             buffered_audio = audio or self._get_dummy_wav()
             if self._support_barge_in:
                 with wave.open(io.BytesIO(buffered_audio), "rb") as wav:
@@ -241,6 +279,83 @@ class GeminiLiveTTS(TextToSpeechEntity):
         )
         return TTSAudioResponse("wav", data_gen())
 
+    @property
+    def _synthesis_rate(self) -> int:
+        """Sample rate of synthesized speech: the same as live turn audio."""
+        return NATIVE_AUDIO_SAMPLE_RATE if self._native_rate_output else 16000
+
+    def _should_synthesize(self, message: str) -> bool:
+        """Read text aloud only when no live turn produced audio for it."""
+        text = (message or "").strip()
+        return (
+            self.can_synthesize_text
+            and bool(text)
+            and not text.startswith(GEMINI_LIVE_TTS_PLACEHOLDER)
+        )
+
+    async def _async_create_client(self, api_key: str) -> Any:
+        """Create the provider client (patched in tests)."""
+        from .gemini import async_create_gemini_client  # noqa: PLC0415
+
+        return await async_create_gemini_client(self.hass, api_key)
+
+    async def _async_synthesize(self, message: str) -> AsyncGenerator[bytes]:
+        """Stream speech for text without a live turn, e.g. an announcement.
+
+        Opens a short Gemini Live session with the configured model and voice
+        and asks it to read the text verbatim. Yields 16-bit mono PCM at
+        ``_synthesis_rate``. Errors are logged and end the stream early, so the
+        pipeline still finishes.
+        """
+        config = {**self.entry.data, **self.entry.options}
+        model = config.get(CONF_MODEL, DEFAULT_MODEL)
+        live_config = LiveConfig(
+            model=model,
+            voice=config.get(CONF_VOICE, DEFAULT_VOICE),
+            speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
+            use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
+            system_instruction=ANNOUNCE_SYSTEM_INSTRUCTION,
+            transcribe_output=False,
+            thinking_level=config.get(
+                CONF_THINKING_LEVEL,
+                MINIMAL_THINKING_LEVEL
+                if model in MINIMAL_THINKING_MODELS
+                else DEFAULT_THINKING_LEVEL,
+            ),
+        )
+        resampler = None if self._native_rate_output else PCM24kTo16kStreamResampler()
+        # The session manager counts the request and enforces any usage budget.
+        session_manager = self.hass.data[self.integration_domain][self.entry.entry_id][
+            GEMINI_SESSION_MANAGER_KEY
+        ]
+        session_id = f"announcement-{uuid4().hex}"
+        produced = 0
+        try:
+            client = await self._async_create_client(config.get(CONF_API_KEY, ""))
+            async with asyncio.timeout(ANNOUNCE_TIMEOUT_SECONDS):
+                async with session_manager.acquire(
+                    session_id, client, live_config
+                ) as session:
+                    # Nothing follows an announcement, so close its connection.
+                    session_manager.retire_session(session_id)
+                    await session.send_text(message)
+                    async for event in session.receive():
+                        if event.audio:
+                            chunk = resampler.process(event.audio) if resampler else event.audio
+                            if chunk:
+                                produced += len(chunk)
+                                yield chunk
+                        if event.turn_complete:
+                            break
+            if resampler is not None and (tail := resampler.flush()):
+                produced += len(tail)
+                yield tail
+        except Exception as err:  # noqa: BLE001 - announcements must never break the pipeline
+            _LOGGER.warning("TTS: could not read text aloud with Gemini Live: %s", err)
+        finally:
+            session_manager.reset_conversation(session_id)
+        _LOGGER.debug("TTS: read text aloud (%d chars, %d audio bytes)", len(message), produced)
+
     def _get_dummy_wav(self) -> bytes:
         """Return 1 second of silence as 16kHz mono 16-bit PCM WAV."""
         # 16000 samples/sec * 2 bytes/sample * 1 sec = 32000 bytes of zero
@@ -251,11 +366,15 @@ class GeminiLiveTTS(TextToSpeechEntity):
 class GPTRealtimeTTS(GeminiLiveTTS):
     """Play native audio produced by the GPT Realtime turn."""
 
+    can_synthesize_text = False
+
     integration_name = "GPT Realtime"
 
 
 class QwenRealtimeTTS(GeminiLiveTTS):
     """Play the native 24 kHz Qwen audio using the shared TTS handoff."""
+
+    can_synthesize_text = False
 
     integration_name = "Qwen Realtime"
 
@@ -271,12 +390,16 @@ class QwenChinaTTS(QwenRealtimeTTS):
 class NovaBedrockTTS(GeminiLiveTTS):
     """Play native Amazon Nova Sonic audio using the shared TTS handoff."""
 
+    can_synthesize_text = False
+
     integration_name = "Amazon Nova Sonic"
     supported_language_codes = NOVA_SUPPORTED_LANGUAGES
 
 
 class ElevenLabsAgentsTTS(GeminiLiveTTS):
     """Play the ElevenLabs agent's 24 kHz voice using the shared TTS handoff."""
+
+    can_synthesize_text = False
 
     integration_name = "ElevenLabs Agents"
 
