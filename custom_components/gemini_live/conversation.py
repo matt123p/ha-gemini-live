@@ -89,6 +89,7 @@ from .openai import OpenAIRealtimeClient
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
+from .device import entry_device_info
 from .runtime import AudioStream, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
 from .utils import pcm_to_wav, resample_24k_to_16k
@@ -119,6 +120,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
     _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
     _attr_supports_streaming = True
+    _attr_has_entity_name = True
+    _attr_translation_key = "live_conversation"
     integration_domain = DOMAIN
     integration_name = "Live Model"
     conversation_event = "live_model_conversation_entry"
@@ -137,8 +140,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         """Initialize the agent."""
         self.hass = hass
         self.entry = entry
-        self._name = self.integration_name
-        self._unique_id = f"{entry.entry_id}_conversation"
+        self._attr_device_info = entry_device_info(entry, self.integration_name)
+        self._attr_unique_id = f"{entry.entry_id}_conversation"
 
     async def _async_create_client(self, api_key: str) -> Any:
         """Create the selected provider adapter."""
@@ -149,16 +152,6 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         if assistant_text == self.tts_placeholder:
             return f"{self.tts_placeholder} {uuid4().hex[:8]}"
         return assistant_text
-
-    @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._name
-
-    @property
-    def unique_id(self) -> str:
-        """Return a unique ID."""
-        return self._unique_id
 
     @property
     def supported_features(self) -> conversation.ConversationEntityFeature:

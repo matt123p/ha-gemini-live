@@ -4,6 +4,12 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+- Grouped speech-to-text, text-to-speech and conversation entities with
+  their entry’s usage sensors. They now have translated names and retain
+  their existing unique IDs. Thanks to
+  [@Desmond-Dong](https://github.com/Desmond-Dong) for the entity naming
+  changes in [PR #34](https://github.com/matt123p/ha-gemini-live/pull/34).
+
 ### Usage sensors and optional budgets
 
 Thanks to [@Desmond-Dong](https://github.com/Desmond-Dong) for proposing

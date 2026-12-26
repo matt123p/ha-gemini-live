@@ -6,7 +6,8 @@ from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_track_time_change
 
-from .const import CONF_MODEL, DOMAIN, GEMINI_SESSION_MANAGER_KEY
+from .const import DOMAIN, GEMINI_SESSION_MANAGER_KEY
+from .device import entry_device_info
 from .meter import UsageMeter
 
 
@@ -14,11 +15,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Only add optional metrics once a provider has supplied a value."""
     data = hass.data[DOMAIN][entry.entry_id]
     meter = data[GEMINI_SESSION_MANAGER_KEY].meter
-    device = DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name=entry.title,
-        model=data.get(CONF_MODEL),
-    )
+    device = entry_device_info(entry)
     added: set[str] = set()
 
     @callback

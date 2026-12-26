@@ -217,6 +217,21 @@
     }
   },
   "entity": {
+    "stt": {
+      "live_stt": {
+        "name": "语音转文字"
+      }
+    },
+    "tts": {
+      "live_tts": {
+        "name": "文字转语音"
+      }
+    },
+    "conversation": {
+      "live_conversation": {
+        "name": "对话"
+      }
+    },
     "sensor": {
       "day_requests": {
         "name": "今日请求次数"

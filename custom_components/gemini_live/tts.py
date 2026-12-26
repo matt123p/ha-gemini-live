@@ -41,6 +41,7 @@ from .const import (
     NOVA_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
+from .device import entry_device_info
 from .runtime import AudioStream
 from .utils import pcm_to_wav, streaming_wav_header
 
@@ -82,6 +83,8 @@ class GeminiLiveTTS(TextToSpeechEntity):
     """
 
     _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "live_tts"
     integration_domain = DOMAIN
     integration_name = "Gemini Live"
     turn_store_key = GEMINI_TURN_STORE_KEY
@@ -98,7 +101,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
         self._native_rate_output = not self._support_barge_in and not bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
-        self._attr_name = self.integration_name
+        self._attr_device_info = entry_device_info(entry, self.integration_name)
         self._attr_unique_id = f"{entry.entry_id}_tts"
 
     @property

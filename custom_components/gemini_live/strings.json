@@ -223,6 +223,21 @@
     }
   },
   "entity": {
+    "stt": {
+      "live_stt": {
+        "name": "Speech to text"
+      }
+    },
+    "tts": {
+      "live_tts": {
+        "name": "Text to speech"
+      }
+    },
+    "conversation": {
+      "live_conversation": {
+        "name": "Conversation"
+      }
+    },
     "sensor": {
       "day_requests": {
         "name": "Daily requests"

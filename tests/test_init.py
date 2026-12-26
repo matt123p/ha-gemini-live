@@ -1,10 +1,51 @@
 """Tests for Gemini Live integration setup."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from custom_components.gemini_live import async_setup_entry
+import pytest
+
+from custom_components.gemini_live import async_setup_entry, conversation, stt, tts
 from custom_components.gemini_live.const import CONF_SUPPORT_BARGE_IN, DOMAIN
+from custom_components.gemini_live.device import entry_device_info
+
+
+@pytest.mark.parametrize(
+    "provider", ["gemini", "openai", "qwen", "qwen_cn", "nova", "elevenlabs"]
+)
+async def test_voice_entity_names_and_registry_identity(provider):
+    entry = SimpleNamespace(
+        entry_id="kitchen",
+        title="Kitchen assistant",
+        data={"provider": provider, "model": "old"},
+        options={"model": "selected"},
+    )
+    device = entry_device_info(entry)
+    assert device["identifiers"] == {(DOMAIN, "kitchen")}
+    assert device["name"] == entry.title
+    assert device["model"] == "selected"
+    for platform, suffix in (
+        (stt, "stt"),
+        (tts, "tts"),
+        (conversation, "conversation"),
+    ):
+        entities = []
+        await platform.async_setup_entry(SimpleNamespace(), entry, entities.extend)
+        (entity,) = entities
+        assert entity.has_entity_name
+        assert entity.translation_key == f"live_{suffix}"
+        assert entity.unique_id == f"kitchen_{suffix}"
+        assert entity.device_info == {**device, "manufacturer": entity.integration_name}
+
+
+def test_voice_entity_translations():
+    root = Path(__file__).parents[1] / "custom_components" / DOMAIN
+    for path in (root / "strings.json", *(root / "translations").glob("*.json")):
+        names = json.loads(path.read_text(encoding="utf-8"))["entity"]
+        for platform in ("stt", "tts", "conversation"):
+            assert names[platform][f"live_{platform}"]["name"]
 
 
 async def test_setup_succeeds_with_barge_in_without_core_interrupt_support(

@@ -106,6 +106,7 @@ from .sounds import (
     SOUND_INSTRUCTION,
     async_sound_response,
 )
+from .device import entry_device_info
 from .runtime import (
     AudioStream,
     PipelineTurn,
@@ -595,6 +596,8 @@ class LiveModelSTT(SpeechToTextEntity):
     """Shared speech-to-text pipeline for realtime model providers."""
 
     _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "live_stt"
     integration_domain = DOMAIN
     integration_name = "Live Model"
     session_manager_key = GEMINI_SESSION_MANAGER_KEY
@@ -610,7 +613,7 @@ class LiveModelSTT(SpeechToTextEntity):
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
         self.entry = entry
-        self._attr_name = self.integration_name
+        self._attr_device_info = entry_device_info(entry, self.integration_name)
         self._attr_unique_id = f"{entry.entry_id}_stt"
 
     async def _async_create_client(self, api_key: str) -> Any:
@@ -625,14 +628,6 @@ class LiveModelSTT(SpeechToTextEntity):
     def _set_detailed_logging(self, enabled: bool) -> None:
         """Set provider package logging verbosity."""
         set_detailed_logging(enabled)
-
-    @property
-    def name(self) -> str:
-        return self._attr_name
-
-    @property
-    def unique_id(self) -> str:
-        return self._attr_unique_id
 
     def _effective_support_barge_in(self) -> bool:
         """Return whether barge-in is both configured and supported by Core."""
