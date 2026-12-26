@@ -33,6 +33,10 @@ _LOGGER = logging.getLogger(__name__)
 _LIVE_URL = "wss://api.openai.com/v1/live/sessions"
 _START_TIMEOUT = 10
 _FINAL_USAGE_TIMEOUT = 2
+_FINAL_MEDIA_BUDGET = 1024 * 1024  # Encoded media bytes plus per-event overhead.
+_MEDIA_EVENTS = {
+    "session.output_audio.delta", "session.input_transcript.delta", "session.output_transcript.delta"
+}
 # shortcut: Live has no end-of-speech event; replace this gap if OpenAI adds one.
 _REPLY_GAP = 1.2
 _DELEGATED_REPLY_GAP = 3.0
@@ -159,6 +163,7 @@ class OpenAILiveSession:
         self._start_attempted = False
         self._finalized = False
         self._close_deadline: float | None = None
+        self._tail_truncated = False
         self._confirmed_usage = False
         self._voice_seconds: int | None = None
         self._web_search_calls: set[str] = set()
@@ -303,9 +308,14 @@ class OpenAILiveSession:
                     self._schedule_reply_gap()
                     event = await self._receive()
             except TimeoutError:
-                async for trailing in self._finish():
+                tail = await self._finish()
+                if not self._finalized:
+                    # A lost close acknowledgement must not leave the
+                    # transport running while the audio consumer is stalled.
+                    await self._ws.close()
+                for trailing in tail:
                     yield trailing
-                self.completed = True
+                self.completed = not self._tail_truncated
                 yield LiveEvent(turn_complete=True)
                 return
             finally:
@@ -389,13 +399,15 @@ class OpenAILiveSession:
             self._confirmed_usage = event["type"] == "session.closed"
         self._finalized = event["type"] == "session.closed"
 
-    async def _finish(self, *, play_trailing_audio: bool = True) -> AsyncIterator[LiveEvent]:
-        """Drain the bounded final event window before publishing turn_complete."""
+    async def _finish(self, *, collect_media: bool = True) -> list[LiveEvent]:
+        """Drain the socket without waiting for playback to take the final media."""
         if self._silence_task is not None:
             self._silence_task.cancel()
             await asyncio.gather(self._silence_task, return_exceptions=True)
+        tail: list[LiveEvent] = []
         if not self._started or not self.is_open:
-            return
+            return tail
+        remaining_media = _FINAL_MEDIA_BUDGET
         try:
             if self._close_deadline is None:
                 self._close_deadline = asyncio.get_running_loop().time() + _FINAL_USAGE_TIMEOUT
@@ -408,16 +420,23 @@ class OpenAILiveSession:
                     self._track_voice(event)
                 elif event["type"] == "response.event":
                     self._response_event(event, closing=True)
-                elif play_trailing_audio and (media := self._media_event(event)):
-                    yield media
+                elif collect_media and event["type"] in _MEDIA_EVENTS:
+                    remaining_media -= 128 + len(event["delta"].encode())
+                    if remaining_media < 0:
+                        # shortcut: cap the buffered tail; revisit if normal finalization reaches it.
+                        _LOGGER.warning("GPT-Live final media exceeded the buffer limit")
+                        self._tail_truncated = True
+                        collect_media = False
+                    elif media := self._media_event(event):
+                        tail.append(media)
         except (TimeoutError, OpenAILiveError, OSError):
             _LOGGER.debug("GPT-Live did not confirm session finalization", exc_info=True)
+        return tail
 
     async def close(self) -> None:
         """Finalize interrupted turns too, without retaining media nobody played."""
         try:
-            async for _ in self._finish(play_trailing_audio=False):
-                pass
+            await self._finish(collect_media=False)
         finally:
             try:
                 await self._ws.close()

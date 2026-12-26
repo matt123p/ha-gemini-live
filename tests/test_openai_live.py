@@ -215,12 +215,17 @@ async def test_graceful_close_is_bounded_and_preserves_partial_usage(monkeypatch
     assert client.meter.snapshot()["day_unconfirmed_sessions"] == 1
 
 
-async def test_close_drains_trailing_audio_and_transcripts_before_completion(monkeypatch):
+@pytest.mark.parametrize("final_seconds", [17, None])
+async def test_close_drains_trailing_audio_despite_slow_playback(monkeypatch, final_seconds):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
-    ws, next_ws = LiveSocket(), LiveSocket()
+    monkeypatch.setattr("gemini_live.openai_live._FINAL_USAGE_TIMEOUT", 0.02)
+    ws, next_ws = LiveSocket(final_seconds=final_seconds), LiveSocket()
+    last_pcm = b"\x00\x08" * 3200
     ws.trailing = [
         ("session.output_audio.delta", {"delta": AUDIO}),
         ("session.output_transcript.delta", {"delta": " world."}),
+        ("session.output_audio.delta", {"delta": base64.b64encode(last_pcm).decode()}),
+        ("session.usage.updated", {"usage": {"seconds": 5}}),
     ]
     client, _ = _client(ws, next_ws)
     config = _config(history_key=voice_history_key("chat", "kitchen", None))
@@ -229,14 +234,41 @@ async def test_close_drains_trailing_audio_and_transcripts_before_completion(mon
             await live.end_audio()
             ws.push("session.output_audio.delta", delta=AUDIO)
             ws.push("session.output_transcript.delta", delta="Hello")
-            events = [event async for event in live.receive()]
+            events = []
+            async for event in live.receive():
+                events.append(event)
+                if event.audio and ws.close_sent.is_set():
+                    # Mimic a playback sink taking longer than the entire
+                    # finalization deadline to accept the first tail chunk.
+                    if final_seconds is None:
+                        assert ws.closed
+                    await asyncio.sleep(0.05)
             assert events[-1].turn_complete
-            assert b"".join(event.audio for event in events[:-1] if event.audio) == PCM * 2
+            assert b"".join(event.audio for event in events[:-1] if event.audio) == PCM * 2 + last_pcm
             assert "".join(event.output_transcript for event in events[:-1] if event.output_transcript) == "Hello world."
+        snapshot = client.meter.snapshot()
+        assert snapshot["voice_seconds"] == (final_seconds or 5)
+        assert snapshot["unconfirmed_sessions"] == int(final_seconds is None)
         async with client.connect(config):
             assert next_ws.sent[0]["session"]["input"][0]["content"][0]["text"] == "Hello world."
     finally:
         client.unload()
+
+
+async def test_final_media_limit_still_drains_billed_usage(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    monkeypatch.setattr("gemini_live.openai_live._FINAL_MEDIA_BUDGET", len(AUDIO) + 128)
+    ws = LiveSocket(final_seconds=17)
+    ws.trailing = [("session.output_audio.delta", {"delta": AUDIO})] * 2
+    client, _ = _client(ws)
+    async with client.connect(_config()) as live:
+        await live.end_audio()
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        events = [event async for event in live.receive()]
+        assert events[-1].turn_complete
+        assert [event.audio for event in events if event.audio] == [PCM, PCM]
+    assert client.meter.snapshot()["voice_seconds"] == 17
+    assert client.meter.snapshot()["unconfirmed_sessions"] == 0
 
 
 async def test_only_one_satellite_can_start_with_one_budget_slot_left():
