@@ -4,6 +4,19 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+### Usage sensors and optional budgets
+
+Thanks to [@Desmond-Dong](https://github.com/Desmond-Dong) for proposing
+usage sensors and budget protection in
+[PR #33](https://github.com/matt123p/ha-gemini-live/pull/33).
+
+- Added diagnostic sensors for each integration entry. All providers share
+  request and connection counts, timing and budget status. Token sensors
+  appear when the provider reports usage.
+- Added optional daily and monthly limits, local cost estimates in Home
+  Assistant's currency and notifications at 80% and 100%. Changing the
+  model or API key preserves the budget.
+
 ### Adaptive follow-up silence detection
 
 Thanks to [@gabotechs](https://github.com/gabotechs) for identifying why

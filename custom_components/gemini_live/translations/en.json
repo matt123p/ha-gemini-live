@@ -136,6 +136,30 @@
   "options": {
     "step": {
       "init": {
+        "menu_options": {
+          "model": "Model settings",
+          "budget": "Usage and budgets"
+        }
+      },
+      "budget": {
+        "title": "Usage and budgets",
+        "description": "Zero disables a limit. Use a flat price per request or both input and output rates where available. Optional audio and cache rates override the base rates. Estimates use Home Assistant’s currency. Limits pause new requests. They cannot cap a provider’s bill.",
+        "data": {
+          "limit_day_requests": "Daily requests limit",
+          "limit_day_tokens": "Daily tokens limit",
+          "limit_day_cost": "Daily estimated cost limit",
+          "limit_month_requests": "Monthly requests limit",
+          "limit_month_tokens": "Monthly tokens limit",
+          "limit_month_cost": "Monthly estimated cost limit",
+          "price_request": "Flat price per request",
+          "price_input": "Input per million tokens",
+          "price_output": "Output per million tokens",
+          "price_input_audio": "Audio input per million tokens",
+          "price_output_audio": "Audio output per million tokens",
+          "price_cached": "Cached input per million tokens"
+        }
+      },
+      "model": {
         "title": "Live model options",
         "description": "Update the provider connection and response settings.",
         "data": {
@@ -189,12 +213,80 @@
       }
     },
     "error": {
+      "invalid_prices": "Choose a flat price or enter both base token rates. Cost limits require pricing.",
       "invalid_speech_language": "Choose a language or region from the dropdown.",
       "gemini_voice_catalog_unavailable": "Could not load the Gemini voice library. Check the API key, retry, or turn off the extended voice library.",
       "gemini_no_voices": "No extended voices match this speech language. Try another language, clear the field, or turn off the extended voice library.",
       "gemini_invalid_voice": "Choose a voice from the current list.",
       "invalid_auth": "The API key was not accepted.",
       "cannot_connect": "Could not create or update the ElevenLabs agent. Check the log for details."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "day_requests": {
+        "name": "Daily requests"
+      },
+      "day_connections": {
+        "name": "Daily connections"
+      },
+      "day_tokens": {
+        "name": "Daily tokens"
+      },
+      "day_cost": {
+        "name": "Daily estimated cost"
+      },
+      "month_requests": {
+        "name": "Monthly requests"
+      },
+      "month_connections": {
+        "name": "Monthly connections"
+      },
+      "month_tokens": {
+        "name": "Monthly tokens"
+      },
+      "month_cost": {
+        "name": "Monthly estimated cost"
+      },
+      "tokens": {
+        "name": "Last request tokens"
+      },
+      "input": {
+        "name": "Last input tokens"
+      },
+      "output": {
+        "name": "Last output tokens"
+      },
+      "input_text": {
+        "name": "Last text input tokens"
+      },
+      "input_audio": {
+        "name": "Last audio input tokens"
+      },
+      "output_text": {
+        "name": "Last text output tokens"
+      },
+      "output_audio": {
+        "name": "Last audio output tokens"
+      },
+      "cached": {
+        "name": "Last cached tokens"
+      },
+      "thoughts": {
+        "name": "Last thinking tokens"
+      },
+      "cost": {
+        "name": "Last estimated cost"
+      },
+      "first_ms": {
+        "name": "Time to first output"
+      },
+      "duration_ms": {
+        "name": "Request duration"
+      },
+      "budget_blocked": {
+        "name": "Budget blocked"
+      }
     }
   },
   "issues": {

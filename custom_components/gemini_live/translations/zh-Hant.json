@@ -132,6 +132,30 @@
   "options": {
     "step": {
       "init": {
+        "menu_options": {
+          "model": "模型設定",
+          "budget": "用量與預算"
+        }
+      },
+      "budget": {
+        "title": "用量與預算",
+        "description": "上限為零時不限制。可按次計價，或同時設定輸入和輸出單價。音訊和快取單價可覆蓋基本單價。估算使用 Home Assistant 貨幣。達到上限後暫停新請求，實際費用以服務商帳單為準。",
+        "data": {
+          "limit_day_requests": "今日請求次數上限",
+          "limit_day_tokens": "今日權杖數上限",
+          "limit_day_cost": "今日估算費用上限",
+          "limit_month_requests": "本月請求次數上限",
+          "limit_month_tokens": "本月權杖數上限",
+          "limit_month_cost": "本月估算費用上限",
+          "price_request": "每次請求固定費用",
+          "price_input": "每百萬輸入權杖價格",
+          "price_output": "每百萬輸出權杖價格",
+          "price_input_audio": "每百萬音訊輸入權杖價格",
+          "price_output_audio": "每百萬音訊輸出權杖價格",
+          "price_cached": "每百萬快取輸入權杖價格"
+        }
+      },
+      "model": {
         "title": "即時模型選項",
         "description": "更新提供方連線與回應設定。",
         "data": {
@@ -183,12 +207,80 @@
       }
     },
     "error": {
+      "invalid_prices": "請選擇固定費用或填寫兩項基本單價。費用上限需要設定價格。",
       "invalid_speech_language": "請從下拉式清單中選擇語言或地區。",
       "gemini_voice_catalog_unavailable": "無法載入 Gemini 音色庫。請檢查 API 金鑰、重試，或關閉擴充音色庫。",
       "gemini_no_voices": "沒有與該語音語言相符的擴充音色。請嘗試其他語言、清除該欄位，或關閉擴充音色庫。",
       "gemini_invalid_voice": "請從目前的清單中選擇音色。",
       "invalid_auth": "API 金鑰未被接受。",
       "cannot_connect": "無法建立或更新 ElevenLabs 代理。詳情請查看日誌。"
+    }
+  },
+  "entity": {
+    "sensor": {
+      "day_requests": {
+        "name": "今日請求次數"
+      },
+      "day_connections": {
+        "name": "今日連線次數"
+      },
+      "day_tokens": {
+        "name": "今日權杖數"
+      },
+      "day_cost": {
+        "name": "今日估算費用"
+      },
+      "month_requests": {
+        "name": "本月請求次數"
+      },
+      "month_connections": {
+        "name": "本月連線次數"
+      },
+      "month_tokens": {
+        "name": "本月權杖數"
+      },
+      "month_cost": {
+        "name": "本月估算費用"
+      },
+      "tokens": {
+        "name": "上次請求權杖數"
+      },
+      "input": {
+        "name": "上次輸入權杖數"
+      },
+      "output": {
+        "name": "上次輸出權杖數"
+      },
+      "input_text": {
+        "name": "上次文字輸入權杖數"
+      },
+      "input_audio": {
+        "name": "上次音訊輸入權杖數"
+      },
+      "output_text": {
+        "name": "上次文字輸出權杖數"
+      },
+      "output_audio": {
+        "name": "上次音訊輸出權杖數"
+      },
+      "cached": {
+        "name": "上次快取權杖數"
+      },
+      "thoughts": {
+        "name": "上次思考權杖數"
+      },
+      "cost": {
+        "name": "上次估算費用"
+      },
+      "first_ms": {
+        "name": "首次輸出耗時"
+      },
+      "duration_ms": {
+        "name": "請求時間"
+      },
+      "budget_blocked": {
+        "name": "預算已阻止請求"
+      }
     }
   },
   "issues": {

@@ -28,11 +28,13 @@ from .elevenlabs import (
     async_delete_tools,
     async_update_agent,
 )
+from .meter import UsageMeter, usage_store
 from .runtime import LiveSessionManager, TurnStore
 from .utils import set_detailed_logging
 
 _LOGGER = logging.getLogger(__name__)
 _ELEVENLABS_STORE_VERSION = 1
+PLATFORMS = ["stt", "tts", "conversation", "sensor"]
 
 
 def _elevenlabs_store(hass: HomeAssistant, entry_id: str) -> Store[dict]:
@@ -46,11 +48,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     set_detailed_logging(bool(config.get(CONF_DETAILED_LOGGING, False)))
 
-    # Store configuration data (merging data and options)
+    storage = usage_store(hass, entry.entry_id)
+    meter = UsageMeter(hass, entry, storage, await storage.async_load() or {})
     hass.data[DOMAIN][entry.entry_id] = {
         **entry.data,
         **entry.options,
-        GEMINI_SESSION_MANAGER_KEY: LiveSessionManager(),
+        GEMINI_SESSION_MANAGER_KEY: LiveSessionManager(meter),
         GEMINI_TURN_STORE_KEY: TurnStore(),
     }
 
@@ -75,18 +78,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(entry.add_update_listener(update_listener))
 
     # Forward setup to the platforms
-    await hass.config_entries.async_forward_entry_setups(entry, ["stt", "tts", "conversation"])
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(
-        entry, ["stt", "tts", "conversation"]
+        entry, PLATFORMS
     )
     if unload_ok:
         entry_data = hass.data[DOMAIN][entry.entry_id]
         await entry_data[GEMINI_SESSION_MANAGER_KEY].async_close_all()
         entry_data[GEMINI_TURN_STORE_KEY].clear()
+        meter = entry_data[GEMINI_SESSION_MANAGER_KEY].meter
+        await meter.store.async_save(meter.data)
         if store := entry_data.get(ELEVENLABS_CACHE_STORE_KEY):
             # Write now, so a reload reads the latest tool IDs and no delayed
             # write recreates the file after the entry is removed.
@@ -117,7 +122,8 @@ async def _async_refresh_agent(hass: HomeAssistant, config: dict) -> None:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Delete the ElevenLabs agent and tools created for a removed entry."""
+    """Remove local usage history and any managed ElevenLabs resources."""
+    await usage_store(hass, entry.entry_id).async_remove()
     config = {**entry.data, **entry.options}
     if config.get(CONF_PROVIDER) != PROVIDER_ELEVENLABS:
         return

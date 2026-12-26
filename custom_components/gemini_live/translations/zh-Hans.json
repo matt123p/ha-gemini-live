@@ -132,6 +132,30 @@
   "options": {
     "step": {
       "init": {
+        "menu_options": {
+          "model": "模型设置",
+          "budget": "用量与预算"
+        }
+      },
+      "budget": {
+        "title": "用量与预算",
+        "description": "上限为零时不限制。可按次定价，或同时设置输入和输出单价。音频和缓存单价可覆盖基础单价。估算使用 Home Assistant 货币。达到上限后暂停新请求，实际费用以服务商账单为准。",
+        "data": {
+          "limit_day_requests": "今日请求次数上限",
+          "limit_day_tokens": "今日令牌数上限",
+          "limit_day_cost": "今日估算费用上限",
+          "limit_month_requests": "本月请求次数上限",
+          "limit_month_tokens": "本月令牌数上限",
+          "limit_month_cost": "本月估算费用上限",
+          "price_request": "每次请求固定费用",
+          "price_input": "每百万输入令牌价格",
+          "price_output": "每百万输出令牌价格",
+          "price_input_audio": "每百万音频输入令牌价格",
+          "price_output_audio": "每百万音频输出令牌价格",
+          "price_cached": "每百万缓存输入令牌价格"
+        }
+      },
+      "model": {
         "title": "实时模型选项",
         "description": "更新提供方连接与响应设置。",
         "data": {
@@ -183,12 +207,80 @@
       }
     },
     "error": {
+      "invalid_prices": "请选择固定费用或填写两项基础单价。费用上限需要设置价格。",
       "invalid_speech_language": "请从下拉列表中选择语言或地区。",
       "gemini_voice_catalog_unavailable": "无法加载 Gemini 音色库。请检查 API 密钥、重试，或关闭扩展音色库。",
       "gemini_no_voices": "没有与该语音语言匹配的扩展音色。请尝试其他语言、清除该字段，或关闭扩展音色库。",
       "gemini_invalid_voice": "请从当前列表中选择音色。",
       "invalid_auth": "API 密钥未被接受。",
       "cannot_connect": "无法创建或更新 ElevenLabs 代理。详情请查看日志。"
+    }
+  },
+  "entity": {
+    "sensor": {
+      "day_requests": {
+        "name": "今日请求次数"
+      },
+      "day_connections": {
+        "name": "今日连接次数"
+      },
+      "day_tokens": {
+        "name": "今日令牌数"
+      },
+      "day_cost": {
+        "name": "今日估算费用"
+      },
+      "month_requests": {
+        "name": "本月请求次数"
+      },
+      "month_connections": {
+        "name": "本月连接次数"
+      },
+      "month_tokens": {
+        "name": "本月令牌数"
+      },
+      "month_cost": {
+        "name": "本月估算费用"
+      },
+      "tokens": {
+        "name": "上次请求令牌数"
+      },
+      "input": {
+        "name": "上次输入令牌数"
+      },
+      "output": {
+        "name": "上次输出令牌数"
+      },
+      "input_text": {
+        "name": "上次文本输入令牌数"
+      },
+      "input_audio": {
+        "name": "上次音频输入令牌数"
+      },
+      "output_text": {
+        "name": "上次文本输出令牌数"
+      },
+      "output_audio": {
+        "name": "上次音频输出令牌数"
+      },
+      "cached": {
+        "name": "上次缓存令牌数"
+      },
+      "thoughts": {
+        "name": "上次思考令牌数"
+      },
+      "cost": {
+        "name": "上次估算费用"
+      },
+      "first_ms": {
+        "name": "首次输出耗时"
+      },
+      "duration_ms": {
+        "name": "请求时长"
+      },
+      "budget_blocked": {
+        "name": "预算已阻止请求"
+      }
     }
   },
   "issues": {

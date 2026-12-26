@@ -21,6 +21,7 @@ from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
 
 from .const import QWEN_REALTIME_URL, qwen_supports_tools
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
+from .usage import realtime_usage
 
 
 class QwenRealtimeError(Exception):
@@ -261,6 +262,8 @@ class QwenRealtimeSession:
                 pending[call.call_id] = call
             elif kind == "response.done":
                 response = event.get("response", {})
+                if isinstance(response.get("usage"), dict):
+                    yield realtime_usage(response)
                 status = response.get("status")
                 if status == "cancelled" and self._support_barge_in:
                     pending.clear()

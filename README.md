@@ -426,6 +426,48 @@ apply to the selected model are omitted from the follow-up form.
 To change the options later, open **Settings > Devices & services**, select
 **Gemini Live**, and select **Configure** or **Reconfigure**.
 
+### Usage sensors and budgets
+
+Open **Settings → Devices & services → Gemini Live** and select the device
+for your entry. Its **Diagnostics** section contains regular Home Assistant
+sensor entities. You can add them to dashboards, view their history or use
+them as automation triggers. Each entry has its own counters, even when
+multiple entries use the same API key.
+
+| Sensors | What they measure |
+| --- | --- |
+| Daily and monthly requests | One typed or voice request when the first input is sent. Audio chunks and tool continuations count as part of that request. A locally filtered silent turn sends no input. |
+| Daily and monthly connections | New live sessions. Several requests can share one connection. |
+| Time to first output and request duration | Milliseconds from the first input, including microphone time. First output includes a tool call. |
+| Last request and period tokens | Provider-reported totals. Input, output, audio, text, cached and thinking breakdowns appear when available. |
+| Last, daily and monthly estimated cost | Local estimates using the prices you enter. Pricing starts when configured. |
+| Budget blocked | `yes` when a configured limit pauses new requests, otherwise `no`. |
+
+Gemini Live, OpenAI Realtime, both Qwen regions and Amazon Nova Sonic can
+report token usage. Providers without token reports, including ElevenLabs
+Agents, still have request limits, timing and optional flat-rate estimates.
+Optional sensors appear after their first measurement. Missing values are
+unknown, not zero.
+
+Select **Configure → Usage and budgets** to set daily or monthly limits.
+All limits are off by default. Enter zero to disable an individual limit.
+For cost estimates, use either a flat amount per request or both input and
+output prices per million tokens, in the currency configured in Home Assistant.
+Optional audio and cached input prices adjust the base rates. Leave them at
+zero to use the base rates. Use **Model settings** to change the API key,
+model or voice without clearing the budget.
+
+Home Assistant issues a persistent notification at 80% and pauses new
+requests at 100%. If a response lacks the measurements needed for a configured
+limit, that limit pauses requests until the period resets or you disable it.
+Counts persist across restarts and reset at local midnight or the start of
+the month. Removing the entry deletes its local meter data.
+
+These limits apply only to this integration entry. In-flight responses,
+simultaneous requests, unreported charges and provider-specific pricing can
+make the actual bill differ from the estimate. Use provider-side spending
+controls when you need an account-wide limit.
+
 ## Create An Assist Pipeline
 
 Each config entry creates three matching provider entities:

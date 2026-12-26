@@ -23,6 +23,7 @@ from .const import (
 )
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
 from .nova_stream import NovaBedrockError, open_stream
+from .usage import nova_usage
 
 _LOGGER = logging.getLogger(__name__)
 _SETUP_TIMEOUT = 15
@@ -222,6 +223,8 @@ class NovaBedrockSession:
 
     def _translate(self, kind: str, event: dict[str, Any]) -> LiveEvent | None:
         content_id = event.get("contentId")
+        if kind == "usageEvent":
+            return nova_usage(event)
         if kind == "completionStart":
             self._interrupted = False
         elif kind == "contentStart" and event.get("type") == "TEXT":

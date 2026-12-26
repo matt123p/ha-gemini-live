@@ -105,6 +105,7 @@ from .elevenlabs import (
     async_update_agent,
 )
 from .gemini import GeminiVoice, async_list_gemini_voices
+from .meter import LIMITS, PERIODS, PRICE_KEYS, USAGE_OPTIONS
 
 _LOGGER = logging.getLogger(__name__)
 _SPEECH_LANGUAGE_TAG = re.compile(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*")
@@ -829,6 +830,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
     async def async_step_reconfigure(self, user_input=None):
         """Reconfigure an existing provider entry."""
         entry = self._get_reconfigure_entry()
+        preserved = _usage_options(entry)
         config = {**entry.data, **entry.options}
         provider = _provider(config)
         if provider == PROVIDER_ELEVENLABS:
@@ -839,7 +841,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
                 config,
                 entry.title,
                 lambda data: self.async_update_reload_and_abort(
-                    entry, data_updates=data, options={}
+                    entry, data_updates=data, options=preserved
                 ),
             )
         if provider == PROVIDER_GEMINI:
@@ -852,7 +854,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             return self.async_update_reload_and_abort(
                 entry,
                 data_updates=user_input,
-                options={},
+                options=preserved,
             )
         return self.async_show_form(
             step_id="reconfigure",
@@ -868,31 +870,106 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
         return GeminiLiveOptionsFlowHandler()
 
 
+def _usage_options(entry: config_entries.ConfigEntry) -> dict:
+    """Model forms replace model options without clearing separate limits."""
+    return (
+        {USAGE_OPTIONS: entry.options[USAGE_OPTIONS]}
+        if USAGE_OPTIONS in entry.options
+        else {}
+    )
+
+
+def _budget_schema(current: dict, currency: str, tokens: bool) -> vol.Schema:
+    fields = {}
+    for key in [
+        *(f"limit_{period}_{metric}" for period in PERIODS for metric in LIMITS),
+        *PRICE_KEYS,
+    ]:
+        if not tokens and (
+            key.endswith("_tokens") or (key in PRICE_KEYS and key != "price_request")
+        ):
+            continue
+        money = key in PRICE_KEYS or key.endswith("_cost")
+        fields[vol.Required(key, default=current.get(key, 0))] = (
+            selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0,
+                    step="any" if money else 1,
+                    mode=selector.NumberSelectorMode.BOX,
+                    **({"unit_of_measurement": currency} if money else {}),
+                )
+            )
+        )
+    return vol.Schema(fields)
+
+
 class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow):
     """Manage live provider options."""
 
     async def async_step_init(self, user_input=None):
+        """Keep usage controls independent of provider-specific model forms."""
+        return self.async_show_menu(step_id="init", menu_options=["model", "budget"])
+
+    async def async_step_budget(self, user_input=None):
+        entry = self.config_entry
+        provider = _provider({**entry.data, **entry.options})
+        tokens = provider in (
+            PROVIDER_GEMINI,
+            PROVIDER_OPENAI,
+            PROVIDER_NOVA,
+            PROVIDER_QWEN,
+            PROVIDER_QWEN_CN,
+        )
+        current = entry.options.get(USAGE_OPTIONS, {})
+        errors = {}
+        if user_input is not None:
+            current = user_input
+            flat = current.get("price_request")
+            rates = any(current.get(key) for key in PRICE_KEYS[1:])
+            cost_limit = any(current.get(f"limit_{p}_cost") for p in PERIODS)
+            both_rates = current.get("price_input") and current.get("price_output")
+            if (
+                (flat and rates)
+                or (rates and not both_rates)
+                or (cost_limit and not (flat or rates))
+            ):
+                errors["base"] = "invalid_prices"
+            else:
+                return self.async_create_entry(
+                    title="", data={**entry.options, USAGE_OPTIONS: current}
+                )
+        return self.async_show_form(
+            step_id="budget",
+            data_schema=_budget_schema(current, self.hass.config.currency, tokens),
+            errors=errors,
+        )
+
+    async def async_step_model(self, user_input=None):
         """Update the provider's connection and response settings."""
         config = {**self.config_entry.data, **self.config_entry.options}
         provider = _provider(config)
         if provider == PROVIDER_ELEVENLABS:
             return await _async_elevenlabs_step(
                 self,
-                "init",
+                "model",
                 user_input,
                 config,
                 self.config_entry.title,
-                lambda data: self.async_create_entry(title="", data=data),
+                lambda data: self.async_create_entry(
+                    title="", data={**data, **_usage_options(self.config_entry)}
+                ),
             )
         if provider == PROVIDER_GEMINI:
-            if form := await self._async_gemini_form("init", user_input, config):
+            if form := await self._async_gemini_form("model", user_input, config):
                 return form
         if user_input is not None:
             user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
-            return self.async_create_entry(title="", data=user_input)
+            return self.async_create_entry(
+                title="", data={**user_input, **_usage_options(self.config_entry)}
+            )
         return self.async_show_form(
-            step_id="init",
+            step_id="model",
             data_schema=_provider_schema(provider, config, self.hass),
         )

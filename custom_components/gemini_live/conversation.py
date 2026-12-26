@@ -17,6 +17,7 @@ from homeassistant.helpers.intent import IntentResponse
 
 from .gemini import GeminiLiveClient, async_create_gemini_client
 from .live import LiveConfig, LiveTool, LiveToolResponse
+from .meter import BudgetExceeded
 from .const import (
     CONF_API_KEY,
     CONF_AWS_SECRET_ACCESS_KEY,
@@ -498,6 +499,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                 )
                                 continue
                             break
+        except BudgetExceeded as exc:
+            return str(exc)
         except TimeoutError:
             _LOGGER.error(
                 "[turn=%s] %s text path timed out", turn_id, self.integration_name

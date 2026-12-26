@@ -11,6 +11,7 @@ from typing import Any
 from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
 
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
+from .usage import realtime_usage
 from .utils import resample_16k_to_24k
 
 _REALTIME_URL = "wss://api.openai.com/v1/realtime"
@@ -244,6 +245,8 @@ class OpenAIRealtimeSession:
                     yield LiveEvent(input_transcript=transcript)
             elif event_type == "response.done":
                 response = event.get("response", {})
+                if isinstance(response.get("usage"), dict):
+                    yield realtime_usage(response)
                 status = response.get("status")
                 if self._support_barge_in and status == "cancelled":
                     # Server VAD interrupted the current generation; a

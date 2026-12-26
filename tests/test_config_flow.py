@@ -294,27 +294,27 @@ async def test_switching_minimal_thinking_models_preserves_level(
     monkeypatch, source, target
 ) -> None:
     flow = _thinking_options_flow(monkeypatch, source)
-    form = await flow.async_step_init()
-    result = await flow.async_step_init(form["data_schema"]({CONF_MODEL: target}))
+    form = await flow.async_step_model()
+    result = await flow.async_step_model(form["data_schema"]({CONF_MODEL: target}))
     assert result["data"][CONF_MODEL] == target
     assert result["data"][CONF_THINKING_LEVEL] == "high"
 
 
 async def test_switching_thinking_models_uses_the_new_models_default(monkeypatch) -> None:
     flow = _thinking_options_flow(monkeypatch, "gemini-3.8-live-extended-thinking")
-    form = await flow.async_step_init()
+    form = await flow.async_step_model()
     assert form["data_schema"]({})[CONF_THINKING_LEVEL] == "high"
-    form = await flow.async_step_init(
+    form = await flow.async_step_model(
         form["data_schema"]({CONF_MODEL: GEMINI_4_LIVE_MODEL})
     )
     assert form["data_schema"]({})[CONF_THINKING_LEVEL] == "minimal"
 
-    form = await flow.async_step_init(
+    form = await flow.async_step_model(
         form["data_schema"]({CONF_MODEL: "gemini-3.8-live-extended-thinking"})
     )
     assert form["data_schema"]({})[CONF_THINKING_LEVEL] == DEFAULT_THINKING_LEVEL
 
-    result = await flow.async_step_init(
+    result = await flow.async_step_model(
         form["data_schema"]({CONF_THINKING_LEVEL: "medium"})
     )
     assert result["data"][CONF_THINKING_LEVEL] == "medium"
@@ -421,12 +421,12 @@ async def test_options_can_reset_a_saved_speech_locale(monkeypatch) -> None:
     flow.hass = SimpleNamespace()
     flow.flow_id = "test"
     flow.handler = "test-entry"
-    form = await flow.async_step_init()
+    form = await flow.async_step_model()
     schema = form["data_schema"]
     assert schema({})[CONF_SPEECH_LANGUAGE] == "fr-CA"
 
     default_language = _validator(schema, CONF_SPEECH_LANGUAGE).config["options"][0]
-    result = await flow.async_step_init(
+    result = await flow.async_step_model(
         schema({CONF_SPEECH_LANGUAGE: default_language["value"]})
     )
     assert {**entry.data, **result["data"]}[CONF_SPEECH_LANGUAGE] == ""

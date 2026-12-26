@@ -113,6 +113,7 @@ from .runtime import (
     active_pipeline_context,
 )
 from .speech_gate import SpeechCalibration, SpeechGate
+from .meter import BudgetExceeded
 from .utils import (
     PCM24kTo16kStreamResampler,
     set_detailed_logging,
@@ -1725,10 +1726,14 @@ class LiveModelSTT(SpeechToTextEntity):
             except asyncio.CancelledError:
                 result_future.set_result(SpeechResult(None, SpeechResultState.ERROR))
             except Exception as exc:  # noqa: BLE001
-                if user_message := self._api_error_message(exc):
-                    _report_api_error(
-                        self.hass, self.entry, self.integration_domain, user_message
-                    )
+                user_message = (
+                    str(exc) if isinstance(exc, BudgetExceeded) else self._api_error_message(exc)
+                )
+                if user_message:
+                    if not isinstance(exc, BudgetExceeded):
+                        _report_api_error(
+                            self.hass, self.entry, self.integration_domain, user_message
+                        )
                     entry_data = self.hass.data[self.integration_domain][
                         self.entry.entry_id
                     ]

@@ -22,6 +22,7 @@ from .const import (
     supports_affective_dialog,
 )
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
+from .usage import gemini_usage
 
 _SUPPORTED_SCHEMA_KEYS = {
     "type",
@@ -252,6 +253,8 @@ class GeminiLiveSession:
             interrupted_turn = False
             receive_next_turn = False
             async for response in self._session.receive():
+                if metadata := getattr(response, "usage_metadata", None):
+                    yield gemini_usage(metadata)
                 status = _interaction_status(response)
                 became_idle = False
                 if self._gemini_4_thinking:

@@ -705,6 +705,7 @@ async def test_removing_an_entry_deletes_its_agent_and_tools(monkeypatch):
         calls.append(("agent", agent_id))
 
     monkeypatch.setattr(gemini_live, "_elevenlabs_store", lambda hass, entry_id: Store())
+    monkeypatch.setattr(gemini_live, "usage_store", lambda *_: AsyncMock())
     monkeypatch.setattr(gemini_live, "async_delete_tools", delete_tools)
     monkeypatch.setattr(gemini_live, "async_delete_agent", delete_agent)
     monkeypatch.setattr(gemini_live, "async_get_clientsession", lambda hass: "http")
@@ -764,6 +765,7 @@ async def test_entry_removal_reports_failures_and_preserves_cache(
         data={CONF_PROVIDER: PROVIDER_ELEVENLABS, CONF_API_KEY: "key",
               CONF_ELEVENLABS_AGENT_ID: "agent_1"},
     )
+    monkeypatch.setattr(gemini_live, "usage_store", lambda *_: AsyncMock())
     await gemini_live.async_remove_entry(SimpleNamespace(), entry)
     assert [(m, p) for m, p, *_ in http.calls] == [
         ("delete", "/v1/convai/agents/agent_1"),
@@ -959,6 +961,8 @@ async def test_unloading_flushes_the_tool_cache(monkeypatch):
             saved.append(dict(data))
 
     class Manager:
+        meter = SimpleNamespace(store=AsyncMock(), data={})
+
         async def async_close_all(self):
             pass
 

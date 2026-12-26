@@ -71,6 +71,10 @@ class LiveEvent:
 
     go_away: Any = None
     session_resumption_update: Any = None
+    # Internal accounting events are consumed before the pipeline sees them.
+    usage: dict[str, int] | None = None
+    usage_id: str | None = None
+    usage_snapshot: bool = False
 
 
 class LiveSession(Protocol):
