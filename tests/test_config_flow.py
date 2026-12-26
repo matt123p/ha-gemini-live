@@ -15,6 +15,7 @@ from gemini_live.config_flow import (
     _strip_unsupported_settings,
 )
 from gemini_live.const import (
+    CONF_FOLLOW_UP_SENSITIVITY,
     CONF_AFFECTIVE_DIALOG,
     CONF_API_KEY,
     CONF_MODEL,
@@ -81,6 +82,23 @@ def test_search_grounding_is_a_gemini_preference() -> None:
     )
     assert result[CONF_SEARCH_GROUNDING] is DEFAULT_SEARCH_GROUNDING
     assert DEFAULT_SEARCH_GROUNDING is False
+
+
+@pytest.mark.parametrize("provider", [PROVIDER_GEMINI, PROVIDER_OPENAI])
+def test_adaptive_follow_up_options(provider):
+    schema = _provider_schema(provider)
+    values = {
+        CONF_API_KEY: "key",
+        CONF_MODEL: _available_models(schema)[0],
+        CONF_VOICE: _VALID_VOICE[provider],
+    }
+    assert schema(values)[CONF_FOLLOW_UP_SENSITIVITY] == "off"
+    options = _validator(schema, CONF_FOLLOW_UP_SENSITIVITY).config["options"]
+    assert [option["label"] for option in options] == ["High", "Normal", "Low", "Off"]
+    for sensitivity in ("high", "normal", "low", "off"):
+        current = {CONF_FOLLOW_UP_SENSITIVITY: sensitivity}
+        result = _provider_schema(provider, current)(values)
+        assert result[CONF_FOLLOW_UP_SENSITIVITY] == sensitivity
 
 
 def test_response_timeout_defaults_and_exposes_range() -> None:

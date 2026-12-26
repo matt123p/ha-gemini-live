@@ -644,17 +644,18 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         intent_response = IntentResponse(language=language)
         intent_response.async_set_speech(assistant_text)
 
+        keep_listening = session_manager.should_continue_conversation(
+            conversation_id,
+            only_after_question=follow_up_only_after_question(
+                {**self.entry.data, **self.entry.options}
+            ),
+        )
+        if keep_listening and voice_turn and voice_turn.speech_profile:
+            session_manager.set_follow_up_profile(conversation_id, voice_turn.speech_profile)
         return conversation.ConversationResult(
             response=intent_response,
             conversation_id=conversation_id,
-            continue_conversation=(
-                session_manager.should_continue_conversation(
-                    conversation_id,
-                    only_after_question=follow_up_only_after_question(
-                        {**self.entry.data, **self.entry.options}
-                    ),
-                )
-            ),
+            continue_conversation=keep_listening,
         )
 
 

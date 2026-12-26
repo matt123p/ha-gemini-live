@@ -45,6 +45,7 @@ from .const import (
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    CONF_FOLLOW_UP_SENSITIVITY,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -67,6 +68,7 @@ from .const import (
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    DEFAULT_FOLLOW_UP_SENSITIVITY,
     DEFAULT_SYSTEM_INSTRUCTION,
     DEFAULT_SEARCH_GROUNDING,
     DOMAIN,
@@ -108,6 +110,7 @@ from .runtime import (
     TextStream,
     active_pipeline_context,
 )
+from .speech_gate import SpeechCalibration, SpeechGate
 from .utils import (
     PCM24kTo16kStreamResampler,
     set_detailed_logging,
@@ -117,6 +120,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Target optimal chunk payload size (100ms of 16kHz 16-bit mono PCM = 3200 bytes)
 OPTIMAL_STREAM_CHUNK_SIZE = 3200
+FOLLOW_UP_ONSET_TIMEOUT = 9.0
 
 # Smaller chunks while barge-in is enabled (40ms of 16kHz 16-bit mono PCM)
 # so user speech is forwarded to the provider with less interruption latency.
@@ -684,6 +688,8 @@ class LiveModelSTT(SpeechToTextEntity):
                 turn_id,
                 conversation_id,
             )
+        # reset_conversation consumes the previous turn's invitation to listen.
+        profile = session_manager.follow_up_profile(conversation_id, device_id)
         session_manager.reset_conversation(conversation_id)
         turn_store = entry_data[self.turn_store_key]
         active_chat_session = chat_session.current_session.get()
@@ -719,6 +725,25 @@ class LiveModelSTT(SpeechToTextEntity):
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
         only_after_question = follow_up_only_after_question(config)
+        calibration = None
+        gate = None
+        sensitivity = config.get(CONF_FOLLOW_UP_SENSITIVITY, DEFAULT_FOLLOW_UP_SENSITIVITY)
+        if sensitivity != "off":
+            if profile is None:
+                calibration = SpeechCalibration()
+            else:
+                threshold = profile.threshold(sensitivity)
+                if threshold is not None:
+                    gate = SpeechGate(threshold)
+                _LOGGER.debug(
+                    "[turn=%s] follow-up RMS speech=%.3f%% noise=%.3f%% "
+                    "threshold=%s sensitivity=%s",
+                    turn_id,
+                    profile.speech,
+                    profile.noise,
+                    f"{threshold:.3f}%" if threshold is not None else "bypassed",
+                    sensitivity,
+                )
         api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
 
         if api_ids:
@@ -937,7 +962,7 @@ class LiveModelSTT(SpeechToTextEntity):
             )
 
             async def send_audio() -> None:
-                nonlocal audio_sent
+                nonlocal audio_sent, last_response_activity
                 try:
                     first_chunk = True
                     audio_buffer = bytearray()
@@ -957,6 +982,14 @@ class LiveModelSTT(SpeechToTextEntity):
                                 if data_offset != -1:
                                     chunk = chunk[data_offset + 8 :]
 
+                        if calibration is not None and not first_audio.is_set():
+                            calibration.add(chunk)
+                        if gate is not None and not gate.open:
+                            chunk = gate.feed(chunk)
+                            if not chunk:
+                                continue
+                            last_response_activity = time.monotonic()
+                            _LOGGER.debug("[turn=%s] follow-up speech detected", turn_id)
                         audio_buffer.extend(chunk)
 
                         while len(audio_buffer) >= stream_chunk_size:
@@ -1004,6 +1037,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     if audio_sent:
                         _LOGGER.debug("[turn=%s] signalling audio stream end", turn_id)
                         await session.end_audio()
+                    elif gate is not None:
+                        _LOGGER.debug("[turn=%s] silent follow-up discarded", turn_id)
                 except asyncio.CancelledError:
                     _LOGGER.warning(
                         "[turn=%s] audio sender cancelled (response_started=%s)",
@@ -1398,6 +1433,15 @@ class LiveModelSTT(SpeechToTextEntity):
                 # HA persistently caches TTS audio by message. A per-turn message
                 # prevents it from replaying an earlier live-model audio stream.
                 tts_message = f"{self.tts_placeholder} {turn_id}"
+                turn_profile = profile
+                if calibration is not None:
+                    turn_profile = calibration.profile(device_id)
+                    _LOGGER.debug(
+                        "[turn=%s] initial RMS speech=%.3f%% noise=%.3f%%",
+                        turn_id,
+                        turn_profile.speech,
+                        turn_profile.noise,
+                    )
                 turn_store.add_voice_turn(
                     PipelineTurn(
                         conversation_id=conversation_id,
@@ -1405,6 +1449,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         assistant_text=tts_message,
                         audio=response_audio_stream,
                         assistant_text_stream=handoff_stream,
+                        speech_profile=turn_profile,
                     )
                 )
                 if not result_future.done():
@@ -1420,11 +1465,20 @@ class LiveModelSTT(SpeechToTextEntity):
             publish_task = asyncio.create_task(publish_streaming_turn())
 
             try:
+                onset_deadline = time.monotonic() + FOLLOW_UP_ONSET_TIMEOUT
                 done: set[asyncio.Task[Any]] = set()
                 while not done:
                     remaining = response_inactivity_timeout - (
                         time.monotonic() - last_response_activity
                     )
+                    # With external VAD disabled the microphone can stay open
+                    # forever. Bound only the wait for the first speech frames.
+                    if support_barge_in and gate is not None and not gate.open:
+                        onset_remaining = onset_deadline - time.monotonic()
+                        if onset_remaining <= 0:
+                            _LOGGER.debug("[turn=%s] silent follow-up expired", turn_id)
+                            return silent_success()
+                        remaining = min(remaining, onset_remaining)
                     if remaining <= 0:
                         _LOGGER.warning(
                             "[turn=%s] cancelling receive task after %.1fs without response activity",

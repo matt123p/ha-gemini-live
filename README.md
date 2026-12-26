@@ -370,6 +370,7 @@ upgrade to the latest version.
 | Detailed logging | Enables verbose logs from this custom integration. These logs can contain transcripts, model details, and tool-call information. |
 | Sound responses | Enables the optional `play_sound` tool for short beep responses instead of speech. Disabled by default. |
 | Listen for a follow-up only when the model needs more info | Available for Gemini, OpenAI, QwenCloud, and ElevenLabs Agents. When enabled, the satellite returns to wake-word mode after each reply unless the model calls `keep_listening` to request an answer. Disabled by default, preserving the current follow-up behaviour. |
+| Follow-up sensitivity | Experimental adaptive silence detection. Choose **High** for quieter replies, **Normal** as a starting point, **Low** to reject more background noise, or **Off** (default) to disable filtering. |
 | Transcribe Gemini / GPT | Streams the model's spoken-response transcript into Home Assistant while native audio is still arriving. Disabled by default for the lowest playback latency. |
 | Google Search grounding | Gemini only. Gives the Live model access to Google's built-in Search tool for current or verifiable web information. Optional and disabled by default. Search use may add Gemini API charges. |
 | Thinking level | Gemini Live 1 and Gemini 4 Live offer **Minimal** (the fast default), **Low**, **Medium**, and **High**. For Gemini 3.8, select **Gemini 3.8 Live Extended Thinking** to use **Low** (default), **Medium**, or **High**. Higher levels may increase latency and cost. |
@@ -386,6 +387,20 @@ with response transcription disabled. If the model omits the call or ends
 the conversation, the satellite returns to wake-word mode.
 The setting reduces unwanted follow-up windows. It does not filter background
 noise while the microphone is open. PersonaPlex does not offer this setting.
+
+**Adaptive follow-up silence detection** works with continuous and question-only
+follow-ups. The first voice command streams normally. The integration estimates
+speech and background levels from up to ten seconds of that command. It keeps
+these measurements in memory for the same device and conversation. If the
+recording lacks a clear difference between speech and noise, filtering is skipped.
+
+For a filtered follow-up, audio starts streaming after 60 ms above the threshold.
+The preceding 300 ms are included to preserve the beginning of the reply.
+High, Normal and Low use 10%, 20% and 35% of the measured speech RMS respectively,
+with a minimum of twice the estimated noise level and 0.1% of full scale.
+Loud background sounds can still trigger streaming. If nobody speaks, the turn
+ends silently when Home Assistant closes the microphone, or after nine seconds
+with barge-in enabled. Detailed logging shows the measured levels and decision.
 
 For most assistants, choose **Gemini 3.8 Live**: it is optimized for immediate,
 low-latency conversation and direct smart-home commands. Choose **Gemini 3.8

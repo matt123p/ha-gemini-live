@@ -20,6 +20,8 @@ CONF_THINKING_LEVEL = "thinking_level"
 CONF_SUPPORT_BARGE_IN = "support_barge_in"
 CONF_AFFECTIVE_DIALOG = "affective_dialog"
 CONF_RESPONSE_TIMEOUT = "response_timeout"
+CONF_FOLLOW_UP_SENSITIVITY = "follow_up_sensitivity"
+DEFAULT_FOLLOW_UP_SENSITIVITY = "off"
 
 DEFAULT_MODEL = "gemini-3.1-flash-live-preview"
 DEFAULT_VOICE = "Puck"

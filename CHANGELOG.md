@@ -4,6 +4,20 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+### Adaptive follow-up silence detection
+
+Thanks to [@gabotechs](https://github.com/gabotechs) for identifying why
+satellites could stay in “Thinking” after a silent follow-up and for proposing
+a microphone level check with buffered audio in
+[PR #31](https://github.com/matt123p/ha-gemini-live/pull/31).
+
+- Added **Follow-up sensitivity** with High, Normal, Low and Off (default).
+  The first command streams normally and sets the speech and background
+  levels used to filter follow-ups on the same device in that conversation.
+- The integration keeps 300 ms of audio before speech starts to preserve
+  the beginning of short replies. With barge-in enabled, filtered follow-ups
+  end silently after nine seconds if no speech is detected.
+
 ### Follow-up listening, timeouts and memory use
 
 Thanks to [@imalleyesandears](https://github.com/imalleyesandears) for

@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 from homeassistant.core import Context, HomeAssistant
 
 from .live import LiveClient, LiveConfig, LiveSession
+from .speech_gate import SpeechProfile
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ class PipelineTurn:
     audio: bytes | AudioStream
     assistant_text_stream: TextStream | None = None
     complete_conversation: bool = False
+    speech_profile: SpeechProfile | None = None
 
 
 class AudioStream:
@@ -300,6 +302,7 @@ class _LiveConnection:
     session: Any
     config_signature: str
     turn_complete: bool = False
+    follow_up_profile: SpeechProfile | None = None
 
 
 class LiveSessionManager:
@@ -386,7 +389,23 @@ class LiveSessionManager:
 
     def complete_conversation(self, conversation_id: str) -> None:
         """Mark a conversation complete and retire its session after the turn."""
+        self.set_follow_up_profile(conversation_id, None)
         self._completed_conversations.add(conversation_id)
+
+    def set_follow_up_profile(
+        self, conversation_id: str, profile: SpeechProfile | None
+    ) -> None:
+        """Arm only the next requested follow-up on this live connection."""
+        if connection := self._connections.get(conversation_id):
+            connection.follow_up_profile = profile
+
+    def follow_up_profile(
+        self, conversation_id: str, device_id: str | None
+    ) -> SpeechProfile | None:
+        """Do not transfer microphone calibration between devices."""
+        connection = self._connections.get(conversation_id)
+        profile = connection.follow_up_profile if connection else None
+        return profile if profile and profile.device_id == device_id else None
 
     def retire_session(self, conversation_id: str) -> None:
         """Retire a failed session without ending the HA conversation."""
@@ -404,6 +423,7 @@ class LiveSessionManager:
 
     def reset_conversation(self, conversation_id: str) -> None:
         """Reset completed conversation status for a new user input."""
+        self.set_follow_up_profile(conversation_id, None)
         self._completed_conversations.discard(conversation_id)
         self._listen_requested.discard(conversation_id)
 

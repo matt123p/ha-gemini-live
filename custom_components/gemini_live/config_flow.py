@@ -28,6 +28,7 @@ from .const import (
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    CONF_FOLLOW_UP_SENSITIVITY,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -45,6 +46,7 @@ from .const import (
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
+    DEFAULT_FOLLOW_UP_SENSITIVITY,
     DEFAULT_MODEL,
     DEFAULT_RESPONSE_TIMEOUT,
     DEFAULT_SEARCH_GROUNDING,
@@ -445,6 +447,18 @@ def _provider_schema(
                 step=1,
                 mode=selector.NumberSelectorMode.BOX,
                 unit_of_measurement="seconds",
+            )
+        ),
+        vol.Optional(
+            CONF_FOLLOW_UP_SENSITIVITY,
+            default=current.get(CONF_FOLLOW_UP_SENSITIVITY, DEFAULT_FOLLOW_UP_SENSITIVITY),
+        ): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(value=value, label=value.title())
+                    for value in ("high", "normal", "low", "off")
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
             )
         ),
     }
