@@ -251,6 +251,11 @@ def follow_up_only_after_question(config: Mapping[str, Any]) -> bool:
     )
 
 
+def openai_live_follow_up_enabled(config: Mapping[str, Any]) -> bool:
+    """A zero GPT Live onset window disables automatic follow-ups entirely."""
+    return bool(config.get(CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT))
+
+
 _END_CONVERSATION_TOOL = LiveTool(
     name=END_CONVERSATION_TOOL_NAME,
     description=(
@@ -681,6 +686,7 @@ class LiveModelSTT(SpeechToTextEntity):
         conversation_id: str,
         device_id: str | None,
         pipeline_context: Context | None = None,
+        tts_token: str | None = None,
     ) -> SpeechResult:
         """Process audio using the configured live-model client."""
         turn_id = uuid4().hex[:8]
@@ -730,6 +736,8 @@ class LiveModelSTT(SpeechToTextEntity):
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
         only_after_question = follow_up_only_after_question(config)
+        if self.uses_openai_live:
+            only_after_question &= openai_live_follow_up_enabled(config)
         calibration = None
         gate = None
         api_prompt = ""
@@ -1215,8 +1223,11 @@ class LiveModelSTT(SpeechToTextEntity):
                                         "conversation_ended": True,
                                     }
                                 elif tool_name == KEEP_LISTENING_TOOL_NAME:
-                                    session_manager.request_listen(conversation_id)
-                                    tool_result = {"success": True, "will_listen": True}
+                                    if self.uses_openai_live and not only_after_question:
+                                        tool_result = {"error": "Follow-up tool is disabled"}
+                                    else:
+                                        session_manager.request_listen(conversation_id)
+                                        tool_result = {"success": True, "will_listen": True}
                                 elif tool_name == PLAY_SOUND_TOOL_NAME:
                                     if not sound_responses_enabled:
                                         tool_result = {
@@ -1493,6 +1504,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         audio=response_audio_stream,
                         assistant_text_stream=handoff_stream,
                         speech_profile=turn_profile,
+                        tts_token=tts_token,
                     )
                 )
                 if not result_future.done():
@@ -1654,10 +1666,6 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
                 response_audio_stream.finish()
                 if handoff_stream is not None:
-                    if self.uses_openai_live and first_audio.is_set() and not handoff_stream.text:
-                        # TTS matches the streamed text, including when native
-                        # audio arrived without optional transcript deltas.
-                        handoff_stream.add_chunk(fallback_user_text)
                     handoff_stream.finish()
                 _LOGGER.warning(
                     "[turn=%s] session tasks complete send_done=%s receive_done=%s audio_sent=%s replied=%s",
@@ -1741,7 +1749,7 @@ class LiveModelSTT(SpeechToTextEntity):
     ) -> SpeechResult:
         """Run the Live turn in the background so TTS can consume it immediately."""
         result_future: asyncio.Future[SpeechResult] = asyncio.Future()
-        conversation_id, device_id, pipeline_context = active_pipeline_context(
+        conversation_id, device_id, pipeline_context, tts_token = active_pipeline_context(
             self.hass,
             self.entity_id,
         )
@@ -1760,6 +1768,7 @@ class LiveModelSTT(SpeechToTextEntity):
                 conversation_id,
                 device_id,
                 pipeline_context,
+                tts_token,
             ),
             f"{self.integration_name} audio turn",
         )

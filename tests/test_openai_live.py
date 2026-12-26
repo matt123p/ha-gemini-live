@@ -8,19 +8,26 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from aiohttp import WSMsgType
+from homeassistant.components import tts as ha_tts
 import pytest
 
 from gemini_live.config_flow import _provider_schema
 from gemini_live.const import PROVIDER_OPENAI, PROVIDER_OPENAI_LIVE
 from gemini_live.conversation import GPTLiveConversationAgent
 from gemini_live.live import LiveConfig, LiveTool, LiveToolResponse
-from gemini_live.meter import UsageMeter
+from gemini_live.meter import BudgetExceeded, USAGE_OPTIONS, UsageMeter
 from gemini_live.openai_live import OpenAILiveClient, OpenAILiveError, voice_history_key
 from gemini_live.runtime import LiveSessionManager
 from gemini_live.stt import GPTLiveSTT
 from gemini_live.tts import GPTLiveTTS
 from test_follow_up_handoff import RecordingChatLog
+from test_runtime import _hass_with_pipeline_runs, _pipeline_run
 from test_stt_barge_in import FakeHass, MicStream, _bind_client, _make_entity, _metadata
+
+
+@pytest.fixture(autouse=True)
+def _stub_budget_notifications(monkeypatch):
+    monkeypatch.setattr("gemini_live.meter.persistent_notification.async_create", Mock())
 
 
 PCM = b"\x00\x04" * 3200
@@ -30,7 +37,7 @@ AUDIO = base64.b64encode(PCM).decode()
 class LiveSocket:
     """Queue documented server events; answer start and close on demand."""
 
-    def __init__(self, *, final_seconds=4, start_error=False):
+    def __init__(self, *, final_seconds=4, start_error=False, acknowledge_start=True):
         self.sent = []
         self.closed = False
         self.started = asyncio.Event()
@@ -38,6 +45,8 @@ class LiveSocket:
         self.frames = asyncio.Queue()
         self.final_seconds = final_seconds
         self.start_error = start_error
+        self.acknowledge_start = acknowledge_start
+        self.trailing = []
 
     def push(self, event_type, **fields):
         self.frames.put_nowait(SimpleNamespace(
@@ -52,11 +61,13 @@ class LiveSocket:
         if event["type"] == "session.start":
             if self.start_error:
                 self.push("error", error={"message": "Bad session configuration"})
-            else:
+            elif self.acknowledge_start:
                 self.push("session.started", session={"id": "live-1"})
             self.started.set()
         if event["type"] == "session.close":
             self.close_sent.set()
+            for event_type, fields in self.trailing:
+                self.push(event_type, **fields)
             if self.final_seconds is not None:
                 self.push("session.closed", reason="close_requested", usage={"seconds": self.final_seconds})
 
@@ -67,9 +78,11 @@ class LiveSocket:
         self.closed = True
 
 
-def _client(*sockets, **options):
+def _client(*sockets, budget=None, **options):
     settings = {"api_key": "test-key", "provider": PROVIDER_OPENAI_LIVE, **options}
-    entry = SimpleNamespace(entry_id="live", title="GPT Live", data=settings, options={})
+    entry = SimpleNamespace(
+        entry_id="live", title="GPT Live", data=settings, options={USAGE_OPTIONS: budget or {}},
+    )
     meter = UsageMeter(SimpleNamespace(config=SimpleNamespace(currency="USD")), entry, Mock(), {})
     http = SimpleNamespace(ws_connect=AsyncMock(side_effect=sockets))
     return OpenAILiveClient(http, settings, meter), http
@@ -202,6 +215,76 @@ async def test_graceful_close_is_bounded_and_preserves_partial_usage(monkeypatch
     assert client.meter.snapshot()["day_unconfirmed_sessions"] == 1
 
 
+async def test_close_drains_trailing_audio_and_transcripts_before_completion(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    ws, next_ws = LiveSocket(), LiveSocket()
+    ws.trailing = [
+        ("session.output_audio.delta", {"delta": AUDIO}),
+        ("session.output_transcript.delta", {"delta": " world."}),
+    ]
+    client, _ = _client(ws, next_ws)
+    config = _config(history_key=voice_history_key("chat", "kitchen", None))
+    try:
+        async with client.connect(config) as live:
+            await live.end_audio()
+            ws.push("session.output_audio.delta", delta=AUDIO)
+            ws.push("session.output_transcript.delta", delta="Hello")
+            events = [event async for event in live.receive()]
+            assert events[-1].turn_complete
+            assert b"".join(event.audio for event in events[:-1] if event.audio) == PCM * 2
+            assert "".join(event.output_transcript for event in events[:-1] if event.output_transcript) == "Hello world."
+        async with client.connect(config):
+            assert next_ws.sent[0]["session"]["input"][0]["content"][0]["text"] == "Hello world."
+    finally:
+        client.unload()
+
+
+async def test_only_one_satellite_can_start_with_one_budget_slot_left():
+    sockets = [LiveSocket(), LiveSocket()]
+    client, _ = _client(*sockets, budget={"limit_day_requests": 1})
+    manager = LiveSessionManager(client.meter, close_after_turn=True)
+
+    async def turn(chat):
+        async with manager.acquire(chat, client, _config()) as live:
+            await live.send_audio(PCM)
+            await asyncio.sleep(0)
+
+    results = await asyncio.gather(turn("kitchen"), turn("bedroom"), return_exceptions=True)
+    assert sum(result is None for result in results) == 1
+    assert sum(isinstance(result, BudgetExceeded) for result in results) == 1
+    assert sum(event["type"] == "session.start" for ws in sockets for event in ws.sent) == 1
+    assert client.meter.snapshot()["day_requests"] == client.meter.snapshot()["day_connections"] == 1
+
+
+async def test_sent_start_with_lost_ack_still_consumes_budget(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._START_TIMEOUT", 0.02)
+    ws, retry = LiveSocket(acknowledge_start=False), LiveSocket()
+    client, _ = _client(ws, retry, budget={"limit_day_requests": 1})
+    with pytest.raises(TimeoutError):
+        async with client.connect(_config()):
+            pytest.fail("No session acknowledgement arrived")
+    assert ws.closed
+    assert [event["type"] for event in ws.sent] == ["session.start"]
+    assert client.meter.snapshot()["day_requests"] == 1
+    assert client.meter.snapshot()["day_unconfirmed_sessions"] == 1
+    with pytest.raises(BudgetExceeded):
+        async with client.connect(_config()):
+            pytest.fail("The sent start used the last budget slot")
+    assert not retry.sent
+
+
+async def test_missing_completed_response_usage_blocks_token_budget():
+    ws = LiveSocket()
+    client, _ = _client(ws, budget={"limit_day_tokens": 10})
+    async with client.connect(_config()):
+        ws.backend("response.completed", response={"id": "missing", "usage": None})
+        ws.backend("response.completed", response={"id": "missing", "usage": None})
+    assert client.meter.snapshot()["day_delegated_responses"] == 1
+    assert client.meter.data["day"]["missing_tokens"] is True
+    with pytest.raises(BudgetExceeded):
+        client.meter.check()
+
+
 async def test_start_rejection_closes_transport_without_sending_input():
     ws = LiveSocket(start_error=True)
     client, _ = _client(ws)
@@ -248,15 +331,15 @@ async def test_transcripts_survive_new_ha_ids_but_stay_scoped_and_expire(monkeyp
         client.unload()
 
 
-@pytest.mark.parametrize("transcribe_output", [False, True])
+@pytest.mark.parametrize(("transcribe_output", "follow_up_timeout"), [(False, 0.03), (True, 0.03), (False, 0)])
 async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserves_follow_up(
-    monkeypatch, transcribe_output,
+    monkeypatch, transcribe_output, follow_up_timeout,
 ):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
     hass = FakeHass()
     entity, manager, turns = _make_entity(hass, {
         "api_key": "k", "model": "gpt-live-1.2", "voice": "marin",
-        "follow_up_only_after_question": True, "live_follow_up_timeout": 0.03,
+        "follow_up_only_after_question": True, "live_follow_up_timeout": follow_up_timeout,
         "llm_hass_api": [],
         "transcribe_openai_live": transcribe_output,
     }, GPTLiveSTT)
@@ -264,7 +347,7 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
     ws = LiveSocket()
     client, http = _client(ws)
     _bind_client(entity, client)
-    monkeypatch.setattr("gemini_live.stt.active_pipeline_context", lambda *_: ("chat", "kitchen", None))
+    monkeypatch.setattr("gemini_live.stt.active_pipeline_context", lambda *_: ("chat", "kitchen", None, None))
     assert entity.audio_processing.requires_external_vad
     mic = MicStream()
     pending = asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
@@ -274,6 +357,11 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
     mic.put(PCM)
     mic.close()
     await asyncio.wait_for(ws.started.wait(), 1)
+    settings = ws.sent[0]["session"]
+    assert any(
+        tool["name"] == "keep_listening" for tool in settings["delegation"]["responses"]["tools"]
+    ) == bool(follow_up_timeout)
+    assert ("delegate opening" in settings["instructions"]) == bool(follow_up_timeout)
     ws.push("session.input_transcript.delta", delta="Turn on a lamp")
     ws.push("session.output_audio.delta", delta=AUDIO)
     ws.backend("response.output_item.done", item={
@@ -297,12 +385,11 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
             chat_log,
         ), 1)
         await asyncio.wait_for(ws.close_sent.wait(), 1)
-        assert ws.closed
         tts = GPTLiveTTS(entity.entry)
         tts.hass = hass
 
         async def message():
-            yield "".join(chat_log.content)
+            yield result.response.speech["plain"]["speech"]
 
         playback = await tts.async_stream_tts_audio(
             SimpleNamespace(message_gen=message(), options={})
@@ -310,7 +397,12 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
         chunks = [chunk async for chunk in playback.data_gen]
         assert chunks[0].startswith(b"RIFF")
         assert b"".join(chunks[1:]) == PCM * 2
-        assert result.continue_conversation
+        assert result.continue_conversation == bool(follow_up_timeout)
+        if not follow_up_timeout:
+            assert manager.follow_up_profile("chat", "kitchen") is None
+            output = next(cmd["item"]["output"] for cmd in ws.sent if cmd["type"] == "response.item.create")
+            assert "disabled" in output
+            return
         assert manager.follow_up_profile("chat", "kitchen") is not None
 
         silent = MicStream()
@@ -322,6 +414,98 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
         silent_turn = turns.take_voice_turn("chat", next_result.text)
         assert silent_turn is not None and silent_turn.complete_conversation
         assert http.ws_connect.await_count == 1
+    finally:
+        await manager.async_close_all()
+        client.unload()
+        turns.clear()
+
+
+async def test_identical_display_prefixes_cannot_cross_satellite_audio(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    hass = FakeHass()
+    entity, manager, turns = _make_entity(hass, {
+        "api_key": "k", "model": "gpt-live-1.2", "voice": "marin",
+        "transcribe_openai_live": True, "llm_hass_api": [],
+    }, GPTLiveSTT)
+    manager.close_after_turn = True
+    sockets = [LiveSocket(), LiveSocket()]
+    client, _ = _client(*sockets)
+    _bind_client(entity, client)
+    playback = GPTLiveTTS(entity.entry)
+    playback.hass = hass
+    agent = GPTLiveConversationAgent(hass, entity.entry)
+    agent.entity_id = "conversation.gpt_live"
+    agent._fire_conversation_entry = lambda *_: None
+    core_manager = SimpleNamespace(
+        token_to_stream={},
+        token_to_stream_cleanup=SimpleNamespace(schedule=Mock()),
+        async_cache_message_stream_in_memory=lambda *, message_stream, **_: message_stream,
+    )
+    run_streams = [
+        ha_tts.ResultStream(
+            hass=hass, token=f"run-{index}-tts", extension="wav", content_type="audio/wav",
+            engine="tts.gpt_live", use_file_cache=False, language="en", options={},
+            supports_streaming_input=True, _manager=core_manager,
+        )
+        for index in range(2)
+    ]
+    monkeypatch.setattr(
+        "gemini_live.conversation.tts.async_get_stream",
+        lambda _, token: next(stream for stream in run_streams if stream.token == token),
+    )
+    monkeypatch.setattr("gemini_live.conversation.tts.get_engine_instance", lambda *_: playback)
+    runs, tasks = [], []
+    prefix = "Here is your response, starting with the same words on both satellites. "
+    expected_audio = [PCM, b"\x00\x08" * 3200]
+    try:
+        for index, ws in enumerate(sockets):
+            runs.append(_pipeline_run(
+                f"run-{index}", conversation_id=f"chat-{index}", started_at=str(index + 1),
+                context=None, stt_entity_id=entity.entity_id, device_id=f"satellite-{index}",
+            ))
+            hass.data.update(_hass_with_pipeline_runs(*runs).data)
+            mic = MicStream()
+            mic.put(PCM)
+            mic.close()
+            task = asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
+            tasks.append(task)
+            await asyncio.wait_for(ws.started.wait(), 1)
+
+        for index, ws in enumerate(sockets):
+            ws.push("session.input_transcript.delta", delta="Say something")
+            ws.push("session.output_audio.delta", delta=base64.b64encode(expected_audio[index]).decode())
+            ws.push("session.output_transcript.delta", delta=prefix)
+            ws.push("session.output_transcript.delta", delta=f"Satellite {index}.")
+
+        logs = [RecordingChatLog(), RecordingChatLog()]
+        for index, task in enumerate(tasks):
+            speech = await asyncio.wait_for(task, 1)
+            result = await asyncio.wait_for(agent._async_handle_message(
+                SimpleNamespace(text=speech.text, language="en", conversation_id=f"chat-{index}"),
+                logs[index],
+            ), 1)
+            assert result.response.speech["plain"]["speech"] == prefix + f"Satellite {index}."
+            assert "".join(logs[index].content) == prefix + f"Satellite {index}."
+
+        # A transcript-only TTS request must not claim either pending turn.
+        async def unbound_transcript():
+            yield prefix
+
+        unbound = await playback.async_stream_tts_audio(
+            SimpleNamespace(message_gen=unbound_transcript(), options={})
+        )
+        unbound_data = b"".join([chunk async for chunk in unbound.data_gen])
+        assert not any(expected in unbound_data for expected in expected_audio)
+
+        for index in (1, 0):
+            stream = run_streams[index]
+            stream.async_set_message_stream(unbound_transcript())
+            message_gen = stream._result_cache.result()
+            response = await playback.async_stream_tts_audio(
+                SimpleNamespace(message_gen=message_gen, options={})
+            )
+            chunks = [chunk async for chunk in response.data_gen]
+            assert b"".join(chunks[1:]) == expected_audio[index]
     finally:
         await manager.async_close_all()
         client.unload()

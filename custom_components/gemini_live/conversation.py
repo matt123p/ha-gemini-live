@@ -6,7 +6,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from homeassistant.components import conversation
+from homeassistant.components import conversation, tts
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
@@ -24,7 +24,6 @@ from .const import (
     CONF_AFFECTIVE_DIALOG,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
-    CONF_LIVE_FOLLOW_UP_TIMEOUT,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -55,7 +54,6 @@ from .const import (
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
     OPENAI_LIVE_CLIENT_KEY,
-    OPENAI_LIVE_FOLLOW_UP_TIMEOUT,
     OPENAI_LIVE_SYSTEM_INSTRUCTION,
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
@@ -81,6 +79,7 @@ from .stt import (
     _add_end_conversation_instruction,
     _add_end_conversation_tool,
     follow_up_only_after_question,
+    openai_live_follow_up_enabled,
     _add_search_tool_instruction,
     _async_load_selected_llm_apis,
     _clear_api_issues,
@@ -96,7 +95,7 @@ from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
 from .device import entry_device_info
-from .runtime import AudioStream, new_conversation_id
+from .runtime import AudioStream, TurnStore, active_intent_tts_token, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
 from .utils import PCMStreamResampler, pcm_to_wav
 
@@ -161,6 +160,31 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             return f"{self.tts_placeholder} {uuid4().hex[:8]}"
         return assistant_text
 
+    def _tts_result_stream(self, token: str | None) -> tts.ResultStream | None:
+        """Only bind the result stream for the matching integration entry."""
+        if token and (stream := tts.async_get_stream(self.hass, token)):
+            engine = tts.get_engine_instance(self.hass, stream.engine)
+            if getattr(engine, "unique_id", None) == f"{self.entry.entry_id}_tts":
+                return stream
+        return None
+
+    def _bind_audio(
+        self, turn_store: TurnStore, audio: bytes | AudioStream, stream: tts.ResultStream | None
+    ) -> str | None:
+        """Bind native audio to an exact key; return the key for unbound results."""
+        key = f"{self.tts_placeholder} {uuid4().hex}"
+        turn_store.add_audio(key, audio)
+        if stream is None:
+            return key
+
+        async def message():
+            yield key
+
+        # Core's per-run stream accepts its first input only. Give it the
+        # exact key before Assist offers it the display transcript.
+        stream.async_set_message_stream(message())
+        return None
+
     @property
     def supported_features(self) -> conversation.ConversationEntityFeature:
         """Return supported features."""
@@ -201,6 +225,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
         keep_listening = follow_up_only_after_question(config)
+        if self.uses_openai_live:
+            keep_listening &= openai_live_follow_up_enabled(config)
         if self.supports_search_grounding:
             encourage_web_search = bool(
                 config.get(
@@ -313,6 +339,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         user_text: str,
         user_input: conversation.ConversationInput,
         conversation_id: str,
+        *,
+        result_stream: tts.ResultStream | None = None,
     ) -> str | None:
         """Send typed text to the live model and cache its audio for TTS."""
         turn_id = uuid4().hex[:8]
@@ -429,8 +457,14 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                         "conversation_ended": True,
                                     }
                                 elif tool_name == KEEP_LISTENING_TOOL_NAME:
-                                    session_manager.request_listen(conversation_id)
-                                    tool_result = {"success": True, "will_listen": True}
+                                    if self.uses_openai_live and not (
+                                        follow_up_only_after_question(config)
+                                        and openai_live_follow_up_enabled(config)
+                                    ):
+                                        tool_result = {"error": "Follow-up tool is disabled"}
+                                    else:
+                                        session_manager.request_listen(conversation_id)
+                                        tool_result = {"success": True, "will_listen": True}
                                 elif tool_name == PLAY_SOUND_TOOL_NAME:
                                     if not sound_responses_enabled:
                                         tool_result = {
@@ -570,7 +604,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         if resampler is not None and not sound_selected:
             resampled_pcm_chunks.append(resampler.flush())
             wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks), resampler.output_rate)
-        turn_store.add_audio(assistant_text, wav_data)
+        if wav_data and result_stream is not None:
+            self._bind_audio(turn_store, wav_data, result_stream)
 
         _LOGGER.warning(
             "[turn=%s] conversation text path complete text_chars=%d audio_chunks=%d wav_bytes=%d elapsed=%.3fs",
@@ -605,6 +640,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         _LOGGER.debug("Conversation Agent received input text: %s", input_text)
 
         voice_turn = turn_store.take_voice_turn(conversation_id, input_text)
+        speech_key = None
         if voice_turn:
             if voice_turn.complete_conversation:
                 session_manager.complete_conversation(conversation_id)
@@ -612,13 +648,12 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             fallback_assistant_text = self._ensure_unique_tts_placeholder(
                 voice_turn.assistant_text
             )
+            result_stream = self._tts_result_stream(voice_turn.tts_token)
+            if voice_turn.audio and (result_stream is not None or not voice_turn.tts_token):
+                speech_key = self._bind_audio(turn_store, voice_turn.audio, result_stream)
             if voice_turn.assistant_text_stream is not None:
                 if not isinstance(voice_turn.audio, AudioStream):
                     raise RuntimeError("Streaming transcript has no streaming audio")
-                turn_store.add_streaming_audio(
-                    voice_turn.assistant_text_stream,
-                    voice_turn.audio,
-                )
 
                 async def transcript_deltas():
                     """Yield the live model's response transcript into Home Assistant."""
@@ -630,17 +665,26 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     if not received_text:
                         yield {"content": fallback_assistant_text}
 
-                async for _content in chat_log.async_add_delta_content_stream(
-                    self.entity_id,
-                    transcript_deltas(),
-                ):
-                    pass
+                if speech_key is None:
+                    async for _content in chat_log.async_add_delta_content_stream(
+                        self.entity_id,
+                        transcript_deltas(),
+                    ):
+                        pass
+                else:
+                    # Without a run stream only the result speech can carry
+                    # the key. Keep the display transcript in the chat log.
+                    async for _chunk in voice_turn.assistant_text_stream.async_chunks():
+                        pass
                 assistant_text = (
                     voice_turn.assistant_text_stream.text or fallback_assistant_text
                 )
+                if speech_key is not None:
+                    chat_log.async_add_assistant_content_without_tools(
+                        conversation.AssistantContent(agent_id=self.entity_id, content=assistant_text)
+                    )
             else:
                 assistant_text = fallback_assistant_text
-                turn_store.add_audio(assistant_text, voice_turn.audio)
                 chat_log.async_add_assistant_content_without_tools(
                     conversation.AssistantContent(
                         agent_id=self.entity_id,
@@ -650,11 +694,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         else:
             session_manager.reset_conversation(conversation_id)
             user_transcript = input_text
+            token = active_intent_tts_token(
+                self.hass, getattr(user_input, "context", None), conversation_id
+            )
             assistant_text = (
                 await self._async_process_text_live(
                     input_text,
                     user_input,
                     conversation_id,
+                    result_stream=self._tts_result_stream(token),
                 )
                 or self.error_response
             )
@@ -668,7 +716,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         self._fire_conversation_entry(user_transcript, assistant_text)
 
         intent_response = IntentResponse(language=language)
-        intent_response.async_set_speech(assistant_text)
+        intent_response.async_set_speech(speech_key or assistant_text)
 
         keep_listening = session_manager.should_continue_conversation(
             conversation_id,
@@ -678,9 +726,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         )
         if self.uses_openai_live:
             config = {**self.entry.data, **self.entry.options}
-            keep_listening = keep_listening and bool(
-                config.get(CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT)
-            )
+            keep_listening = keep_listening and openai_live_follow_up_enabled(config)
         if keep_listening and voice_turn and voice_turn.speech_profile:
             session_manager.set_follow_up_profile(conversation_id, voice_turn.speech_profile)
         return conversation.ConversationResult(

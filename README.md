@@ -40,9 +40,9 @@ The integration deliberately bends that arrangement:
    the microphone audio to the selected realtime provider.
 2. In the same live turn, the model transcribes the user, calls any required Home
    Assistant Assist tools, and starts producing native audio.
-3. The conversation entity passes a provider-specific, per-turn placeholder through
-   Home Assistant. The unique ID prevents Home Assistant's
-   persistent TTS cache from replaying audio from an earlier turn.
+3. The conversation entity binds a unique audio key to that Assist run's TTS
+   stream, separately from any displayed transcript. Earlier replies and other
+   satellites cannot match the audio key by speaking the same words.
 4. The matching TTS entity doesn't actually perform Text-to-speech but instead
    streams the native audio directly from the live model.
 
@@ -146,9 +146,9 @@ use the satellite's usual stop or new-wake controls.
 
 GPT Live has no server event for the end of a spoken response. After microphone
 capture ends, the integration waits for an audio gap with no delegated work
-pending, then releases the audio stream to finish playback locally and sends
-`session.close`. Home Assistant can continue playing queued audio while OpenAI
-finalizes usage. The response inactivity timeout and a two-minute session
+pending, then sends `session.close`. It forwards any remaining audio and text
+while waiting briefly for final usage, then Home Assistant finishes playing
+the queued audio. The response inactivity timeout and a two-minute session
 limit also bound stalled or continuously active turns. The audio-gap behavior
 and satellite playback timing still need validation on live hardware.
 
@@ -168,7 +168,9 @@ and [voice usage and costs](https://developers.openai.com/api/docs/guides/voice-
 The Diagnostics sensors report billed voice seconds, delegated Responses
 tokens, local function calls, and hosted web-search calls separately.
 Unconfirmed sessions are counted separately; if final usage is missing, the last
-reported voice snapshot is a lower bound. Entry budgets can limit new requests
+reported voice snapshot is a lower bound. GPT Live reserves a request before
+sending `session.start`; a sent start still counts if the acknowledgement is
+lost. Entry budgets can limit new requests
 and delegated tokens; the integration does not estimate GPT Live costs.
 
 ### QwenCloud setup

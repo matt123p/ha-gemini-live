@@ -101,15 +101,15 @@ def _calls(*names):
     ],
 )
 async def test_voice_follow_up_handoff(
-    entity_class, agent_class, transcribe, enabled, names, expected
+    entity_class, agent_class, transcribe, enabled, names, expected, monkeypatch
 ):
     await _voice_handoff(
-        entity_class, agent_class, transcribe, enabled, names, expected
+        entity_class, agent_class, transcribe, enabled, names, expected, monkeypatch
     )
 
 
 async def _voice_handoff(
-    entity_class, agent_class, transcribe, enabled, names, expected, *, late=False
+    entity_class, agent_class, transcribe, enabled, names, expected, monkeypatch, *, late=False
 ):
     hass = FakeHass()
     entity, manager, turns = _make_entity(
@@ -120,6 +120,13 @@ async def _voice_handoff(
     manager.request_listen(CONVERSATION_ID)
     session = FollowUpReply(_calls(*names), late=late)
     client = ScriptedClient(session)
+    playback = []
+    monkeypatch.setattr("gemini_live.conversation.tts.async_get_stream", lambda *_: (
+        SimpleNamespace(engine="tts.live", async_set_message_stream=playback.append)
+    ))
+    monkeypatch.setattr("gemini_live.conversation.tts.get_engine_instance", lambda *_: (
+        SimpleNamespace(unique_id=f"{entity.entry.entry_id}_tts")
+    ))
     _bind_client(entity, client)
     mic = MicStream()
     mic.put(MIC_CHUNK)
@@ -139,6 +146,7 @@ async def _voice_handoff(
             result_future,
             CONVERSATION_ID,
             None,
+            tts_token="run-tts",
         )
     )
     try:
@@ -155,7 +163,9 @@ async def _voice_handoff(
                         # Assist can start playing before the model finishes.
                         key = delta["content"]
                         assert len(key) > 60 and "Which lamp?" not in key
-                        audio = turns.take_streaming_audio(key)
+                        message = await anext(playback[0])
+                        await playback[0].aclose()
+                        audio = turns.take_audio(message)
                         assert audio is not None
                         chunks = audio.async_chunks()
                         assert await anext(chunks) == AUDIO_A
@@ -190,7 +200,7 @@ async def _voice_handoff(
     "names,expected",
     [(("keep_listening",), True), (("keep_listening", "end_conversation"), False)],
 )
-async def test_tool_during_playback_counts_before_returning_decision(names, expected):
+async def test_tool_during_playback_counts_before_returning_decision(names, expected, monkeypatch):
     await _voice_handoff(
         GeminiLiveSTT,
         GeminiLiveConversationAgent,
@@ -198,6 +208,7 @@ async def test_tool_during_playback_counts_before_returning_decision(names, expe
         True,
         names,
         expected,
+        monkeypatch,
         late=True,
     )
 

@@ -48,6 +48,7 @@ class PipelineTurn:
     assistant_text_stream: TextStream | None = None
     complete_conversation: bool = False
     speech_profile: SpeechProfile | None = None
+    tts_token: str | None = None
 
 
 class AudioStream:
@@ -220,7 +221,7 @@ HANDOFF_TIMEOUT = 120.0
 class _Handoff:
     """One unclaimed pipeline result, identified by instance even for repeated text."""
 
-    key: PipelineTurn | str | TextStream
+    key: PipelineTurn | str
     audio: bytes | AudioStream
 
 
@@ -291,25 +292,6 @@ class TurnStore:
                 return item.audio
         return None
 
-    def add_streaming_audio(self, text: TextStream, audio: AudioStream) -> None:
-        """Store audio waiting for Home Assistant's streaming TTS input."""
-        self._add(_Handoff(text, audio))
-
-    def take_streaming_audio(self, initial_text: str) -> AudioStream | None:
-        """Take streaming audio whose transcript matches the TTS input."""
-        for item in self._pending:
-            if not isinstance(item.key, TextStream):
-                continue
-            transcript = item.key.text
-            if transcript and (
-                transcript.startswith(initial_text)
-                or initial_text.startswith(transcript)
-            ):
-                self._take(item)
-                assert isinstance(item.audio, AudioStream)
-                return item.audio
-        return None
-
 
 @dataclass(slots=True)
 class _LiveConnection:
@@ -354,7 +336,7 @@ class LiveSessionManager:
         signature = self._config_signature(config)
         conversation_lock = self._lock_for(conversation_id)
         async with conversation_lock:
-            if self.meter:
+            if self.meter and not self.meter.duration_billed:
                 try:
                     self.meter.check()
                 except BudgetExceeded:
@@ -378,7 +360,7 @@ class LiveSessionManager:
                     config_signature=signature,
                 )
                 self._connections[conversation_id] = connection
-                if self.meter:
+                if self.meter and not self.meter.duration_billed:
                     self.meter.add(connections=1)
                 _LOGGER.info(
                     "Opened live-model session for conversation %s with config %s",
@@ -644,11 +626,51 @@ def new_conversation_id() -> str:
     return uuid4().hex
 
 
+def _pipeline_runs(hass: HomeAssistant):
+    """Yield the active Assist runs and their debug events."""
+    from homeassistant.components.assist_pipeline.pipeline import KEY_ASSIST_PIPELINE  # noqa: PLC0415
+
+    if pipeline_data := hass.data.get(KEY_ASSIST_PIPELINE):
+        for runs in pipeline_data.pipeline_runs._pipeline_runs.values():
+            for run in runs.values():
+                if debug := pipeline_data.pipeline_debug.get(run.pipeline.id, {}).get(run.id):
+                    yield run, debug.events
+
+
+def active_intent_tts_token(
+    hass: HomeAssistant, context: Context | None, conversation_id: str
+) -> str | None:
+    """Find a typed Assist turn's TTS stream; unrelated chat has no stream."""
+    from homeassistant.components.assist_pipeline import PipelineEventType  # noqa: PLC0415
+
+    if context is None:
+        return None
+    tokens = []
+    try:
+        for run, events in _pipeline_runs(hass):
+            if run.context is not context:
+                continue
+            token = None
+            active = False
+            for event in events:
+                if event.type == PipelineEventType.RUN_START and event.data:
+                    token = (event.data.get("tts_output") or {}).get("token")
+                elif event.type == PipelineEventType.INTENT_START and event.data:
+                    active = event.data.get("conversation_id") == conversation_id
+                elif event.type in (PipelineEventType.INTENT_END, PipelineEventType.ERROR, PipelineEventType.RUN_END):
+                    active = False
+            if token and active:
+                tokens.append(token)
+    except AttributeError:
+        return None
+    return tokens[0] if len(tokens) == 1 else None
+
+
 def active_pipeline_context(
     hass: HomeAssistant,
     stt_entity_id: str,
-) -> tuple[str, str | None, Context | None]:
-    """Resolve conversation, device, and command context for the active STT run.
+) -> tuple[str, str | None, Context | None, str | None]:
+    """Resolve the conversation, device, context, and TTS token of the STT run.
 
     Home Assistant keeps these on PipelineRun but does not currently pass them
     through SpeechMetadata. The device ID is the same one Home Assistant
@@ -663,54 +685,43 @@ def active_pipeline_context(
     """
     try:
         from homeassistant.components.assist_pipeline import PipelineEventType  # noqa: PLC0415
-        from homeassistant.components.assist_pipeline.pipeline import KEY_ASSIST_PIPELINE  # noqa: PLC0415
 
-        pipeline_data = hass.data[KEY_ASSIST_PIPELINE]
-        candidates: list[tuple[str, str, str | None, Context | None]] = []
-        for runs in pipeline_data.pipeline_runs._pipeline_runs.values():
-            for run in runs.values():
-                debug = pipeline_data.pipeline_debug.get(run.pipeline.id, {}).get(
-                    run.id
-                )
-                if debug is None:
-                    continue
-                conversation_id: str | None = None
-                device_id = getattr(run, "_device_id", None)
-                stt_started: str | None = None
-                stt_ended = False
-                for event in debug.events:
-                    if event.type == PipelineEventType.RUN_START and event.data:
-                        conversation_id = event.data.get("conversation_id")
-                    elif event.type == PipelineEventType.STT_START:
-                        stt_started = (
-                            event.timestamp
-                            if event.data and event.data.get("engine") == stt_entity_id
-                            else None
-                        )
-                        stt_ended = False
-                    elif event.type in (
-                        PipelineEventType.STT_END,
-                        PipelineEventType.RUN_END,
-                        PipelineEventType.ERROR,
-                    ):
-                        stt_ended = True
-                if conversation_id and stt_started and not stt_ended:
-                    candidates.append(
-                        (
-                            stt_started,
-                            conversation_id,
-                            device_id,
-                            getattr(run, "context", None),
-                        )
+        candidates: list[tuple[str, str, str | None, Context | None, str | None]] = []
+        for run, events in _pipeline_runs(hass):
+            conversation_id: str | None = None
+            tts_token: str | None = None
+            device_id = getattr(run, "_device_id", None)
+            stt_started: str | None = None
+            stt_ended = False
+            for event in events:
+                if event.type == PipelineEventType.RUN_START and event.data:
+                    conversation_id = event.data.get("conversation_id")
+                    tts_token = (event.data.get("tts_output") or {}).get("token")
+                elif event.type == PipelineEventType.STT_START:
+                    stt_started = (
+                        event.timestamp
+                        if event.data and event.data.get("engine") == stt_entity_id
+                        else None
                     )
+                    stt_ended = False
+                elif event.type in (
+                    PipelineEventType.STT_END,
+                    PipelineEventType.RUN_END,
+                    PipelineEventType.ERROR,
+                ):
+                    stt_ended = True
+            if conversation_id and stt_started and not stt_ended:
+                candidates.append(
+                    (stt_started, conversation_id, device_id, getattr(run, "context", None), tts_token)
+                )
         if candidates:
-            _, conversation_id, device_id, pipeline_context = max(
+            _, conversation_id, device_id, pipeline_context, tts_token = max(
                 candidates,
                 key=lambda candidate: candidate[0],
             )
             if not isinstance(pipeline_context, Context):
                 pipeline_context = None
-            return conversation_id, device_id, pipeline_context
+            return conversation_id, device_id, pipeline_context, tts_token
     except Exception:  # noqa: BLE001
         _LOGGER.debug(
             "Could not resolve active pipeline conversation ID",
@@ -723,4 +734,4 @@ def active_pipeline_context(
         "using temporary conversation %s",
         conversation_id,
     )
-    return conversation_id, None, None
+    return conversation_id, None, None, None

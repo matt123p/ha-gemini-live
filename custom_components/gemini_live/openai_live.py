@@ -100,6 +100,8 @@ class OpenAILiveClient:
             )
         session = OpenAILiveSession(ws, self.meter)
         try:
+            if self._unloaded:
+                raise OpenAILiveError("GPT Live entry was unloaded during startup")
             history = self._history.get(config.history_key) if config.history_key else None
             messages = [message for turn in history[0] for message in turn] if history else []
             async with asyncio.timeout(_START_TIMEOUT):
@@ -154,7 +156,9 @@ class OpenAILiveSession:
         self._ws = ws
         self._meter = meter
         self._started = False
+        self._start_attempted = False
         self._finalized = False
+        self._close_deadline: float | None = None
         self._confirmed_usage = False
         self._voice_seconds: int | None = None
         self._web_search_calls: set[str] = set()
@@ -222,6 +226,8 @@ class OpenAILiveSession:
         }
         if effort := settings.get(CONF_LIVE_REASONING_EFFORT):
             responses["reasoning"] = {"effort": effort}
+        self._meter.reserve_live_start()
+        self._start_attempted = True
         await self._send("session.start", session={
             "model": config.model,
             "instructions": instructions,
@@ -297,6 +303,8 @@ class OpenAILiveSession:
                     self._schedule_reply_gap()
                     event = await self._receive()
             except TimeoutError:
+                async for trailing in self._finish():
+                    yield trailing
                 self.completed = True
                 yield LiveEvent(turn_complete=True)
                 return
@@ -306,19 +314,8 @@ class OpenAILiveSession:
             event_type = event["type"]
             if event_type != "session.usage.updated":
                 self._reply_activity = asyncio.get_running_loop().time()
-            if event_type == "session.output_audio.delta":
-                audio = base64.b64decode(event["delta"], validate=True)
-                self._has_audio |= bool(audio)
-                if audio:
-                    self._awaiting_spoken_result = False
-                yield LiveEvent(audio=audio)
-            elif event_type == "session.input_transcript.delta":
-                self.user_text.append(event["delta"])
-                yield LiveEvent(input_transcript=event["delta"])
-            elif event_type == "session.output_transcript.delta":
-                self.assistant_text.append(event["delta"])
-                if self._transcribe_output:
-                    yield LiveEvent(output_transcript=event["delta"])
+            if media := self._media_event(event):
+                yield media
             elif event_type == "session.delegation.created":
                 delegation = event["delegation"]
                 self._active_delegations.add(delegation["id"])
@@ -332,6 +329,22 @@ class OpenAILiveSession:
                 raise OpenAILiveError(f"GPT-Live session ended: {event['reason']}")
             elif event_type == "session.usage.updated":
                 self._track_voice(event)
+
+    def _media_event(self, event: dict[str, Any]) -> LiveEvent | None:
+        if event["type"] == "session.output_audio.delta":
+            audio = base64.b64decode(event["delta"], validate=True)
+            if audio:
+                self._has_audio = True
+                self._awaiting_spoken_result = False
+            return LiveEvent(audio=audio)
+        if event["type"] == "session.input_transcript.delta":
+            self.user_text.append(event["delta"])
+            return LiveEvent(input_transcript=event["delta"])
+        if event["type"] == "session.output_transcript.delta":
+            self.assistant_text.append(event["delta"])
+            if self._transcribe_output:
+                return LiveEvent(output_transcript=event["delta"])
+        return None
 
     def _response_event(self, envelope: dict[str, Any], *, closing: bool = False) -> list[LiveToolCall]:
         event = envelope["event"]
@@ -357,7 +370,7 @@ class OpenAILiveSession:
                 return []
             self._finished_responses.add(response["id"])
             self._response_delegations.pop(response["id"], None)
-            if isinstance(response.get("usage"), dict):
+            if event_type == "response.completed" or isinstance(response.get("usage"), dict):
                 self._meter.record_live_backend(response)
             calls = self._tool_calls.pop(delegation_id, {})
             if not closing and event_type == "response.completed" and calls:
@@ -376,33 +389,40 @@ class OpenAILiveSession:
             self._confirmed_usage = event["type"] == "session.closed"
         self._finalized = event["type"] == "session.closed"
 
-    async def close(self) -> None:
-        """Send session.close, drain final usage, then bound transport cleanup."""
+    async def _finish(self, *, play_trailing_audio: bool = True) -> AsyncIterator[LiveEvent]:
+        """Drain the bounded final event window before publishing turn_complete."""
+        if self._silence_task is not None:
+            self._silence_task.cancel()
+            await asyncio.gather(self._silence_task, return_exceptions=True)
+        if not self._started or not self.is_open:
+            return
         try:
-            if self._silence_task is not None:
-                self._silence_task.cancel()
-                await asyncio.gather(self._silence_task, return_exceptions=True)
-            if self._started and self.is_open:
-                try:
-                    async with asyncio.timeout(_FINAL_USAGE_TIMEOUT):
-                        await self._send("session.close")
-                        while not self._finalized:
-                            event = await self._receive(ignore_error=True)
-                            if event["type"] in ("session.usage.updated", "session.closed"):
-                                self._track_voice(event)
-                            elif event["type"] == "response.event":
-                                self._response_event(event, closing=True)
-                            elif self.completed and event["type"] == "session.output_transcript.delta":
-                                self.assistant_text.append(event["delta"])
-                            elif self.completed and event["type"] == "session.input_transcript.delta":
-                                self.user_text.append(event["delta"])
-                except (TimeoutError, OpenAILiveError, OSError):
-                    _LOGGER.debug("GPT-Live did not confirm session finalization", exc_info=True)
+            if self._close_deadline is None:
+                self._close_deadline = asyncio.get_running_loop().time() + _FINAL_USAGE_TIMEOUT
+                async with asyncio.timeout_at(self._close_deadline):
+                    await self._send("session.close")
+            while not self._finalized and asyncio.get_running_loop().time() < self._close_deadline:
+                async with asyncio.timeout_at(self._close_deadline):
+                    event = await self._receive(ignore_error=True)
+                if event["type"] in ("session.usage.updated", "session.closed"):
+                    self._track_voice(event)
+                elif event["type"] == "response.event":
+                    self._response_event(event, closing=True)
+                elif play_trailing_audio and (media := self._media_event(event)):
+                    yield media
+        except (TimeoutError, OpenAILiveError, OSError):
+            _LOGGER.debug("GPT-Live did not confirm session finalization", exc_info=True)
+
+    async def close(self) -> None:
+        """Finalize interrupted turns too, without retaining media nobody played."""
+        try:
+            async for _ in self._finish(play_trailing_audio=False):
+                pass
         finally:
             try:
                 await self._ws.close()
             finally:
-                if self._started:
+                if self._start_attempted:
                     self._meter.record_live_session(
                         self._voice_seconds, self._confirmed_usage,
                         len(self._seen_calls), len(self._web_search_calls),

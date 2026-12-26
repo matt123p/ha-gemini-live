@@ -173,18 +173,25 @@ class UsageMeter:
 
     def record_live_backend(self, response: dict) -> None:
         """Record one distinct delegated response's usage for token budgets."""
-        event = realtime_usage(response)
-        if event.usage_id in self.seen:
+        response_id = response.get("id")
+        if response_id in self.seen:
             return
-        if event.usage_id:
-            self.seen.append(event.usage_id)
-        usage = event.usage or {}
+        if response_id:
+            self.seen.append(response_id)
+        usage = {}
+        if isinstance(response.get("usage"), dict):
+            usage = realtime_usage(response).usage or {}
         self.add(
             tokens=usage.get("tokens"),
             delegated_responses=1,
             **{f"delegated_{key}": usage[key]
                for key in ("input", "output", "cached", "tokens") if key in usage},
         )
+
+    def reserve_live_start(self) -> None:
+        """Check and reserve together before attempting a billable session.start."""
+        self.check()
+        self.add(requests=1, connections=1)
 
     def record_live_session(
         self, seconds: int | None, finalized: bool, function_calls: int, web_search_calls: int
@@ -227,6 +234,10 @@ class MeteredTurn:
     def _start(self) -> None:
         if self.started is not None:
             return
+        if self.meter.duration_billed:
+            # GPT Live reserves at session.start, before any input is sent.
+            self.started = monotonic()
+            return
         # Recheck after connection setup. Another satellite may have used the
         # last available request while this one was connecting.
         self.meter.check()
@@ -243,7 +254,8 @@ class MeteredTurn:
         await self.session.send_audio(audio)
 
     async def end_audio(self) -> None:
-        self.meter.check(continuation=True)
+        if not self.meter.duration_billed:
+            self.meter.check(continuation=True)
         await self.session.end_audio()
 
     async def send_text(self, text: str) -> None:

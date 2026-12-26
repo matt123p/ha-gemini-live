@@ -1,10 +1,9 @@
 """Text-to-Speech platform for Gemini Live."""
 
-import asyncio
 import io
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from typing import Any
 import wave
 
@@ -196,26 +195,12 @@ class GeminiLiveTTS(TextToSpeechEntity):
                     )
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         turn_store = entry_data[self.turn_store_key]
-        try:
-            initial_text = await anext(request.message_gen)
-        except StopAsyncIteration:
-            initial_text = ""
-
-        audio = turn_store.take_streaming_audio(initial_text)
-        message = initial_text
-
-        if audio is None:
-            message += "".join([chunk async for chunk in request.message_gen])
-            audio = turn_store.take_audio(message)
+        message = "".join([chunk async for chunk in request.message_gen])
+        audio = turn_store.take_audio(message)
 
         async def data_gen() -> AsyncGenerator[bytes]:
             if isinstance(audio, AudioStream):
 
-                async def drain_message_stream() -> None:
-                    async for _chunk in request.message_gen:
-                        pass
-
-                drain_task = asyncio.create_task(drain_message_stream())
                 unsubscribe_interrupt = None
                 if (
                     self._support_barge_in
@@ -241,9 +226,6 @@ class GeminiLiveTTS(TextToSpeechEntity):
                 finally:
                     if unsubscribe_interrupt is not None:
                         unsubscribe_interrupt()
-                    drain_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await drain_task
                 return
             buffered_audio = _playback_wav(audio or self._get_dummy_wav(), preferred_rate)
             if self._support_barge_in:

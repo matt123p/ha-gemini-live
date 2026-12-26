@@ -45,7 +45,7 @@ class _TurnStore:
     def __init__(self, audio: AudioStream) -> None:
         self.audio = audio
 
-    def take_streaming_audio(self, _message: str) -> AudioStream:
+    def take_audio(self, _message: str) -> AudioStream:
         return self.audio
 
 
@@ -210,19 +210,15 @@ async def test_placeholder_tts_waits_for_all_live_audio(barge_in: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_closing_tts_cancels_live_audio_and_message_drain() -> None:
-    """Closing playback must not wait for the remaining conversation text."""
+async def test_closing_tts_cancels_live_audio() -> None:
+    """Closing playback cancels the provider stream."""
     cancelled = Mock()
     audio = AudioStream(on_cancel=cancelled)
     await audio.add_chunk(b"audio")
     entity = _make_tts(barge_in=True, audio=audio)
 
-    async def message() -> AsyncGenerator[str]:
-        yield "-- gemini live --"
-        await asyncio.Event().wait()
-
     request = SimpleNamespace(
-        message_gen=message(), options={}, on_audio_interrupt=Mock()
+        message_gen=_message_gen(), options={}, on_audio_interrupt=Mock()
     )
     response = await entity.async_stream_tts_audio(request)
     await anext(response.data_gen)
