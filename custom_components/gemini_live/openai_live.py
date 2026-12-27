@@ -183,7 +183,9 @@ class OpenAILiveSession:
         self._seen_calls: set[str] = set()
         self._finished_responses: set[str] = set()
         self._response_delegations: dict[str, str | None] = {}
-        self._unidentified_delegations: set[str] = set()
+        self._unidentified_delegations: set[str | None] = set()
+        self._accounted_delegations: set[str] = set()
+        self._seen_output_items: set[str] = set()
         self._active_delegations: set[str | None] = set()
         self._transcribe_output = False
         self._partial_audio = b""
@@ -378,7 +380,14 @@ class OpenAILiveSession:
 
             event_type = event["type"]
             if media := self._media_event(event):
+                paused_at = asyncio.get_running_loop().time()
                 yield media
+                # Time spent waiting for local playback is not server silence.
+                paused_for = asyncio.get_running_loop().time() - paused_at
+                if self._last_speech is not None:
+                    self._last_speech += paused_for
+                if self._result_due is not None:
+                    self._result_due += paused_for
             elif event_type == "session.delegation.created":
                 self._delegation_created(event["delegation"])
                 self._begin_delegation()
@@ -435,23 +444,28 @@ class OpenAILiveSession:
         return None
 
     def _delegation_created(self, delegation: dict[str, Any]) -> None:
-        self._active_delegations.add(delegation["id"])
+        delegation_id = delegation["id"]
         if response_id := delegation.get("response_id"):
-            if response_id not in self._finished_responses:
-                self._response_delegations[response_id] = delegation["id"]
+            if response_id in self._finished_responses:
+                return
+            self._response_delegations[response_id] = delegation_id
         else:
-            self._unidentified_delegations.add(delegation["id"])
+            self._unidentified_delegations.add(delegation_id)
+        self._accounted_delegations.discard(delegation_id)
+        self._active_delegations.add(delegation_id)
 
     def _response_event(self, envelope: dict[str, Any], *, closing: bool = False) -> list[LiveToolCall]:
         event = envelope["event"]
         event_type = event["type"]
-        response_id = event.get("response", {}).get("id")
+        response_id = event.get("response", {}).get("id") or event.get("response_id")
         delegation_id = envelope.get("delegation_id") or self._response_delegations.get(response_id)
         if delegation_id is None and len(self._active_delegations) == 1:
             delegation_id = next(iter(self._active_delegations))
         if event_type in ("response.created", "response.in_progress"):
             if response_id in self._finished_responses:
                 return []
+            if delegation_id is not None:
+                self._accounted_delegations.discard(delegation_id)
             self._response_delegations[event["response"]["id"]] = delegation_id
             self._unidentified_delegations.discard(delegation_id)
             self._active_delegations.add(delegation_id)
@@ -463,7 +477,25 @@ class OpenAILiveSession:
             item = event["item"]
             if item["type"] == "web_search_call":
                 self._web_search_calls.add(item["id"])
-            elif not closing and item["type"] == "function_call" and item["call_id"] not in self._seen_calls:
+            item_id = item.get("id") or item.get("call_id") or envelope.get("event_id")
+            if item_id:
+                if item_id in self._seen_output_items:
+                    return []
+                self._seen_output_items.add(item_id)
+            if response_id in self._finished_responses or (
+                response_id is None and delegation_id in self._accounted_delegations
+            ):
+                return []
+            if response_id is not None:
+                self._response_delegations[response_id] = delegation_id
+                if delegation_id is not None:
+                    self._accounted_delegations.discard(delegation_id)
+            elif delegation_id not in self._response_delegations.values():
+                self._unidentified_delegations.add(delegation_id)
+            self._active_delegations.add(delegation_id)
+            if not closing:
+                self._begin_delegation()
+            if not closing and item["type"] == "function_call" and item["call_id"] not in self._seen_calls:
                 self._tool_calls.setdefault(delegation_id, {})[item["call_id"]] = LiveToolCall(
                     item["name"], item["call_id"], _decode_arguments(item["arguments"])
                 )
@@ -482,6 +514,8 @@ class OpenAILiveSession:
                 self._active_delegations.add(delegation_id)
                 self._begin_delegation()
                 return list(calls.values())
+            if delegation_id is not None:
+                self._accounted_delegations.add(delegation_id)
             self._active_delegations.discard(delegation_id)
             if not closing and not self._active_delegations:
                 self._delegation_due = None

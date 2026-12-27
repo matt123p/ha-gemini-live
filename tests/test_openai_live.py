@@ -614,6 +614,65 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
         turns.clear()
 
 
+async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.035)
+    blocked_pcm = b"\x00\x08" * 3200
+    blocked_audio = base64.b64encode(blocked_pcm).decode()
+    third_chunk_read = asyncio.Event()
+
+    class BackpressuredSocket(LiveSocket):
+        async def receive(self):
+            message = await super().receive()
+            if json.loads(message.data).get("delta") == blocked_audio:
+                third_chunk_read.set()
+            return message
+
+        async def send_json(self, event):
+            await super().send_json(event)
+            if event["type"] == "response.create":
+                self.backend("response.completed", response={"id": "result", "usage": {"total_tokens": 1}})
+                self.push("session.output_audio.delta", delta=AUDIO)
+                self.push("session.output_transcript.delta", delta=" The desk lamp is on.")
+
+    ws = BackpressuredSocket()
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
+    call = AsyncMock(return_value={"success": True})
+    tool = SimpleNamespace(name="HassTurnOn", description="Turn on a light", parameters=SimpleNamespace(schema={}))
+    api = SimpleNamespace(tools=[tool], api_prompt="", custom_serializer=None, async_call_tool=call)
+    monkeypatch.setattr("gemini_live.stt._async_load_selected_llm_apis", AsyncMock(return_value=api))
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.push("session.input_transcript.delta", delta="Turn on the desk lamp.")
+        ws.push("session.output_transcript.delta", delta="One moment.")
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        speech = await asyncio.wait_for(result, 1)
+        turn = turns.take_voice_turn("chat", speech.text)
+        async with contextlib.aclosing(turn.audio.async_chunks()) as chunks:
+            assert await anext(chunks) == PCM  # Attach the real Assist playback consumer.
+            ws.push("session.output_audio.delta", delta=AUDIO)  # Fill its queue.
+            ws.push("session.output_audio.delta", delta=blocked_audio)
+            await asyncio.wait_for(third_chunk_read.wait(), 1)
+            ws.backend("response.created", response={"id": "action"})
+            ws.backend("response.output_item.done", item={
+                "type": "function_call", "name": "HassTurnOn", "call_id": "once", "arguments": "{}",
+            })
+            ws.backend("response.completed", response={"id": "action", "usage": {"total_tokens": 1}})
+            await asyncio.sleep(0.09)  # Backpressure exceeds the scaled spoken-reply gap.
+            assert not ws.close_sent.is_set()
+            assert b"".join([chunk async for chunk in chunks]) == PCM + blocked_pcm + PCM
+        await asyncio.gather(*hass.background_tasks)
+        assert call.await_count == 1
+        assert ws.close_sent.is_set()
+        history, _ = client._history[voice_history_key("chat", "kitchen", None)]
+        assert history[-1][-1]["content"][0]["text"] == "One moment. The desk lamp is on."
+    finally:
+        await manager.async_close_all()
+        client.unload()
+        turns.clear()
+
+
 @pytest.mark.parametrize("finish_backend", [True, False])
 async def test_stt_delegation_has_its_own_deadline_and_quiet_does_not_finish_it(
     monkeypatch, finish_backend,
@@ -722,6 +781,47 @@ async def test_unfinished_delegation_marks_budget_unknown_without_losing_voice(t
     else:
         assert "day_delegated_responses" not in snapshot
         assert snapshot["budget_blocked"] == "yes"
+
+
+@pytest.mark.parametrize("when", ["receive", "close"])
+@pytest.mark.parametrize("terminal", ["missing", "later", "already-accounted"])
+@pytest.mark.parametrize("with_response_id", [False, True])
+async def test_output_item_alone_accounts_for_observed_backend_work(when, terminal, with_response_id):
+    ws = LiveSocket(final_seconds=17)
+    client, _ = _client(ws, budget={"limit_day_tokens": 10})
+    item = {
+        "delegation_id": "search",
+        "event": {"type": "response.output_item.done", "item": {"type": "web_search_call", "id": "item-1"}},
+    }
+    if with_response_id:
+        item["event"]["response_id"] = "lookup"
+    done = {
+        "delegation_id": "search",
+        "event": {"type": "response.completed", "response": {"id": "lookup", "usage": {"total_tokens": 2}}},
+    }
+    async with client.connect(_config()) as live:
+        if terminal == "already-accounted":
+            ws.push("response.event", **done)
+        if when == "receive":
+            ws.push("response.event", **item)
+        else:
+            ws.trailing.append(("response.event", item))
+        if terminal == "later":
+            ws.trailing += [("response.event", done)] * 2
+            ws.trailing.append(("response.event", item))  # A repeated item must not reopen accounting.
+        # A media event behind the live events gives a barrier without waiting for a turn.
+        ws.push("session.input_transcript.delta", delta="Check the weather")
+        async with contextlib.aclosing(live.receive()) as events:
+            assert (await asyncio.wait_for(anext(events), 1)).input_transcript
+    snapshot = client.meter.snapshot()
+    assert snapshot["voice_seconds"] == 17 and snapshot["unconfirmed_sessions"] == 0
+    assert snapshot["web_search_calls"] == 1
+    if terminal == "missing":
+        assert "day_delegated_responses" not in snapshot
+        assert snapshot["budget_blocked"] == "yes"
+    else:
+        assert snapshot["day_delegated_responses"] == 1 and snapshot["day_tokens"] == 2
+        assert snapshot["budget_blocked"] == "no"
 
 
 @pytest.mark.parametrize("mode", ["spoken", "text", "timeout"])
