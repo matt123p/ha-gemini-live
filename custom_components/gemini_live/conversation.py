@@ -659,6 +659,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             result_stream = self._tts_result_stream(voice_turn.tts_token)
             if voice_turn.audio and (result_stream is not None or not voice_turn.tts_token):
                 speech_key = self._bind_audio(turn_store, voice_turn.audio, result_stream)
+            elif voice_turn.audio and self.uses_openai_live:
+                _LOGGER.warning(
+                    "GPT Live received native audio but could not bind Assist playback; "
+                    "check that the pipeline uses STT, conversation and TTS from the same GPT Live entry"
+                )
             if voice_turn.assistant_text_stream is not None:
                 if not isinstance(voice_turn.audio, AudioStream):
                     raise RuntimeError("Streaming transcript has no streaming audio")

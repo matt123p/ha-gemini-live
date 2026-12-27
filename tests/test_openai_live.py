@@ -3,12 +3,19 @@
 import asyncio
 import base64
 import contextlib
+from importlib.util import module_from_spec, spec_from_file_location
 import json
+from pathlib import Path
+import shutil
+import struct
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from aiohttp import WSMsgType
+from aiohttp import WSMsgType, web
+from aiohttp.test_utils import TestClient, TestServer
 from homeassistant.components.assist_pipeline import PipelineEventType
+from homeassistant.components.assist_pipeline.default_pipeline import _DefaultPipelineProcessor
+from homeassistant.components import ffmpeg
 from homeassistant.components import tts as ha_tts
 from homeassistant.core import Context
 import pytest
@@ -19,7 +26,7 @@ from gemini_live.conversation import GPTLiveConversationAgent
 from gemini_live.live import LiveConfig, LiveTool, LiveToolResponse
 from gemini_live.meter import BudgetExceeded, USAGE_OPTIONS, UsageMeter
 from gemini_live.openai_live import OpenAILiveClient, OpenAILiveError, voice_history_key
-from gemini_live.runtime import LiveSessionManager
+from gemini_live.runtime import LiveSessionManager, active_pipeline_context
 from gemini_live.stt import GPTLiveSTT
 from gemini_live.tts import GPTLiveTTS
 from gemini_live.utils import pcm_to_wav, resample_24k_to_16k
@@ -34,6 +41,7 @@ def _stub_budget_notifications(monkeypatch):
 
 
 PCM = b"\x00\x04" * 3200
+AUDIO_BUFFER_FILL_PCM = b"\x00\x04" * 4800
 AUDIO = base64.b64encode(PCM).decode()
 QUIET_PCM = b"\x10\x00" * 800
 QUIET = base64.b64encode(QUIET_PCM).decode()
@@ -433,7 +441,7 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
         )
         chunks = [chunk async for chunk in playback.data_gen]
         assert chunks[0].startswith(b"RIFF")
-        assert b"".join(chunks[1:]) == PCM * 2
+        assert b"".join(chunks[1:]) == resample_24k_to_16k(PCM * 2)
         assert result.continue_conversation == bool(follow_up_timeout)
         if not follow_up_timeout:
             assert manager.follow_up_profile("chat", "kitchen") is None
@@ -542,7 +550,7 @@ async def test_identical_display_prefixes_cannot_cross_satellite_audio(monkeypat
                 SimpleNamespace(message_gen=message_gen, options={})
             )
             chunks = [chunk async for chunk in response.data_gen]
-            assert b"".join(chunks[1:]) == expected_audio[index]
+            assert b"".join(chunks[1:]) == resample_24k_to_16k(expected_audio[index])
     finally:
         await manager.async_close_all()
         client.unload()
@@ -607,9 +615,128 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
         assert ws.close_sent.is_set()
         speech = await asyncio.wait_for(result, 1)
         turn = turns.take_voice_turn("chat", speech.text)
-        assert b"".join([chunk async for chunk in turn.audio.async_chunks()]) == PCM + QUIET_PCM + PCM
+        assert b"".join([chunk async for chunk in turn.audio.async_chunks()]) == resample_24k_to_16k(PCM + QUIET_PCM + PCM)
     finally:
         await manager.async_close_all()
+        client.unload()
+        turns.clear()
+
+
+@pytest.mark.parametrize("rate", [16000, 48000], ids=["esphome-speaker", "hassmic-http"])
+async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(monkeypatch, rate):
+    # Load Core's dependency-free parser without bootstrapping ESPHome.
+    parser_path = Path(ha_tts.__file__).parents[1] / "esphome" / "wav_parser.py"
+    spec = spec_from_file_location("esphome_wav_parser", parser_path)
+    parser = module_from_spec(spec)
+    spec.loader.exec_module(parser)
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe_openai_live=False)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if rate == 48000 and ffmpeg_bin is None:
+        pytest.skip("ffmpeg is required for Core to render Hassmic's 48 kHz WAV")
+    playback = GPTLiveTTS(entity.entry)
+    playback.hass = hass
+    playback._attr_name = "GPT Live"
+    monkeypatch.setattr(playback, "async_write_ha_state", lambda: None)
+    monkeypatch.setattr(ha_tts, "get_engine_instance", lambda *_: playback)
+    hass.data[ffmpeg.DATA_FFMPEG] = SimpleNamespace(binary=ffmpeg_bin or "unused-for-matching-pcm")
+    hass.bus = SimpleNamespace(async_listen_once=Mock())
+    core_tts = ha_tts.SpeechManager(hass, False, "", 300)
+    core_tts.token_to_stream_cleanup = core_tts.memcache_cleanup = SimpleNamespace(schedule=Mock())
+    hass.data[ha_tts.DATA_TTS_MANAGER] = core_tts
+    events = []
+    processor = _DefaultPipelineProcessor(SimpleNamespace(
+        hass=hass,
+        pipeline=SimpleNamespace(tts_engine="tts.gpt_live", tts_language="en", tts_voice=None),
+        audio_settings=SimpleNamespace(needs_processor=False),
+        tts_audio_output="wav" if rate == 16000 else {
+            ha_tts.ATTR_PREFERRED_FORMAT: "wav",
+            ha_tts.ATTR_PREFERRED_SAMPLE_RATE: rate,
+            ha_tts.ATTR_PREFERRED_SAMPLE_CHANNELS: 1,
+            ha_tts.ATTR_PREFERRED_SAMPLE_BYTES: 2,
+        },
+        process_event=events.append,
+    ))
+    await processor.prepare_text_to_speech()
+    stream = processor.tts_stream
+    run = _pipeline_run("speaker", conversation_id="chat", started_at="1", context=Context())
+    run.events[0].data["tts_output"]["token"] = stream.token
+    hass.data.update(_hass_with_pipeline_runs(run).data)
+    monkeypatch.setattr("gemini_live.stt.active_pipeline_context", active_pipeline_context)
+    agent = GPTLiveConversationAgent(hass, entity.entry)
+    agent.entity_id = "conversation.gpt_live"
+    agent._fire_conversation_entry = lambda *_: None
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        if rate == 16000:
+            ws.push("session.input_transcript.delta", delta="Hello")
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        speech = await asyncio.wait_for(result, 1)
+        if rate == 48000:
+            assert speech.text.startswith("-- gemini live --")
+        answer = await agent._async_handle_message(
+            SimpleNamespace(text=speech.text, language="en", conversation_id="chat"),
+            RecordingChatLog(),
+        )
+        await processor.text_to_speech(answer.response.speech["plain"]["speech"])
+        assert [event.type for event in events] == [PipelineEventType.TTS_START, PipelineEventType.TTS_END]
+        tts_output = events[-1].data["tts_output"]
+        assert tts_output["mime_type"] in ("audio/wav", "audio/x-wav")
+        result_stream = ha_tts.async_get_stream(hass, tts_output["token"])
+        assert result_stream is stream and stream.extension == "wav"
+        if rate == 16000:
+            pcm = bytearray()
+            async for chunk, _ in parser.stream_wav(
+                result_stream.async_stream_result(), expected_channels=1,
+                expected_width=2, expected_sample_rate=rate,
+            ):
+                pcm.extend(chunk)
+            assert pcm == resample_24k_to_16k(PCM)
+        else:
+            app = web.Application()
+            view = ha_tts.TextToSpeechView(core_tts)
+
+            async def get_audio(request):
+                return await view.get(request, request.match_info["token"])
+
+            app.router.add_get(view.url, get_audio)
+            async with TestClient(TestServer(app)) as http, http.get(tts_output["url"]) as response:
+                assert response.status == 200 and response.content_type == tts_output["mime_type"]
+                pcm = bytearray()
+                async for chunk, _ in parser.stream_wav(
+                    response.content.iter_chunked(1024), expected_channels=1,
+                    expected_width=2, expected_sample_rate=rate,
+                ):
+                    pcm.extend(chunk)
+            assert any(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+    finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        client.unload()
+        turns.clear()
+
+
+@pytest.mark.parametrize("quiet_audio", [False, True])
+async def test_backend_tokens_without_audible_pcm_are_diagnosed(monkeypatch, caplog, quiet_audio):
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATED_REPLY_GAP", 0.01)
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.backend("response.completed", response={"id": "backend", "usage": {"total_tokens": 2}})
+        if quiet_audio:
+            ws.push("session.output_audio.delta", delta=QUIET)
+        assert (await asyncio.wait_for(result, 1)).text is None
+        assert client.meter.snapshot()["day_delegated_tokens"] == 2
+        assert f"provider_pcm_bytes={len(QUIET_PCM) if quiet_audio else 0} backend_responses=1" in caplog.text
+    finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
         client.unload()
         turns.clear()
 
@@ -650,8 +777,8 @@ async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history
         speech = await asyncio.wait_for(result, 1)
         turn = turns.take_voice_turn("chat", speech.text)
         async with contextlib.aclosing(turn.audio.async_chunks()) as chunks:
-            assert await anext(chunks) == PCM  # Attach the real Assist playback consumer.
-            ws.push("session.output_audio.delta", delta=AUDIO)  # Fill its queue.
+            assert await anext(chunks) == resample_24k_to_16k(PCM)[:-2]
+            ws.push("session.output_audio.delta", delta=base64.b64encode(AUDIO_BUFFER_FILL_PCM).decode())
             ws.push("session.output_audio.delta", delta=blocked_audio)
             await asyncio.wait_for(third_chunk_read.wait(), 1)
             ws.backend("response.created", response={"id": "action"})
@@ -661,7 +788,8 @@ async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history
             ws.backend("response.completed", response={"id": "action", "usage": {"total_tokens": 1}})
             await asyncio.sleep(0.09)  # Backpressure exceeds the scaled spoken-reply gap.
             assert not ws.close_sent.is_set()
-            assert b"".join([chunk async for chunk in chunks]) == PCM + blocked_pcm + PCM
+            expected = resample_24k_to_16k(PCM + AUDIO_BUFFER_FILL_PCM + blocked_pcm + PCM)
+            assert b"".join([chunk async for chunk in chunks]) == expected[len(resample_24k_to_16k(PCM)) - 2:]
         await asyncio.gather(*hass.background_tasks)
         assert call.await_count == 1
         assert ws.close_sent.is_set()
@@ -702,7 +830,9 @@ async def test_stt_delegation_has_its_own_deadline_and_quiet_does_not_finish_it(
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
         turn = turns.take_voice_turn("chat", speech.text)
         audio = b"".join([chunk async for chunk in turn.audio.async_chunks()])
-        assert audio == (PCM + QUIET_PCM + PCM if finish_backend else PCM)
+        expected = resample_24k_to_16k(PCM + QUIET_PCM + PCM if finish_backend else PCM)
+        # An incomplete turn does not flush a trailing partial sample group.
+        assert audio == (expected if finish_backend else expected[:-2])
         assert manager.should_continue_conversation("chat") is finish_backend
         assert bool(client._history) is finish_backend
     finally:

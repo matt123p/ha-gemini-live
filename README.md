@@ -164,6 +164,17 @@ value. Longer inputs use Responses directly to avoid truncating text to fit
 the voice prompt. Text-only chat returns the backend's text. Assist plays
 usable native audio even when OpenAI does not send captions.
 
+If a satellite is silent, check the Assist run trace and Home Assistant logs.
+`GPT Live produced no audible PCM` reports whether OpenAI sent no PCM
+(`provider_pcm_bytes=0`) or only PCM below the speech threshold. Backend tokens
+can be reported in either case. If the run reaches `tts-end`, check for
+`audio/wav` (or `audio/x-wav`) and look for a playback or HTTP fetch error.
+GPT Live delivers 16 kHz, 16-bit mono PCM for standard ESPHome speakers.
+Home Assistant converts it to the device's requested format, such as 48 kHz
+WAV for Hassmic's HTTP playback. Use the same GPT Live integration entry
+for STT, conversation and TTS. Omit the audio URL/token and transcripts
+when sharing diagnostics.
+
 **Local context expiry** defaults to 900 seconds after the last completed
 turn, independently of Home Assistant's chat-session timeout. Set it to `0` to
 disable recall. The integration seeds each fresh session with short transcripts

@@ -180,7 +180,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
     ) -> TTSAudioResponse:
         """Stream the live model's native audio response as it arrives."""
         options = getattr(request, "options", None) or {}
-        preferred_rate = _preferred_rate(options)
+        preferred_rate = _preferred_rate(options) or _preferred_rate(self.default_options)
         if self._support_barge_in:
             native_options = {
                 ATTR_PREFERRED_FORMAT: "wav",
@@ -261,6 +261,16 @@ class GPTLiveTTS(GeminiLiveTTS):
     """Play native audio produced by the GPT Live turn."""
 
     integration_name = "GPT Live"
+
+    @property
+    def supported_options(self) -> list[str]:
+        """Choose the PCM rate here; let Core handle other format conversions."""
+        return [ATTR_PREFERRED_SAMPLE_RATE]
+
+    @property
+    def default_options(self) -> dict[str, Any]:
+        """Default to the standard ESPHome speaker rate."""
+        return {ATTR_PREFERRED_SAMPLE_RATE: 16000}
 
 
 class QwenRealtimeTTS(GeminiLiveTTS):

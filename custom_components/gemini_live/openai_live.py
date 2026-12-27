@@ -196,6 +196,9 @@ class OpenAILiveSession:
         self._last_speech: float | None = None
         self._result_due: float | None = None
         self._quiet_pcm = bytearray()
+        self._input_pcm_bytes = 0
+        self._output_pcm_bytes = 0
+        self._audible_pcm_bytes = 0
         self._response_timeout = DEFAULT_RESPONSE_TIMEOUT
         self._speak_typed_input = False
         self._text_only = False
@@ -281,6 +284,7 @@ class OpenAILiveSession:
             await self._send("session.input_audio.append", audio=base64.b64encode(
                 resample_16k_to_24k(audio[:aligned])
             ).decode("ascii"))
+            self._input_pcm_bytes += aligned
 
     async def end_audio(self) -> None:
         """Keep the Live timeline advancing after Assist stops forwarding its mic."""
@@ -421,6 +425,7 @@ class OpenAILiveSession:
     def _media_event(self, event: dict[str, Any]) -> LiveEvent | None:
         if event["type"] == "session.output_audio.delta":
             audio = base64.b64decode(event["delta"], validate=True)
+            self._output_pcm_bytes += len(audio)
             samples = len(audio) // 2
             if not samples or sum(
                 sample * sample for (sample,) in struct.iter_unpack("<h", audio[:samples * 2])
@@ -430,6 +435,7 @@ class OpenAILiveSession:
                     self._quiet_pcm.extend(audio[:room])
                 return None
             self._last_speech = asyncio.get_running_loop().time()
+            self._audible_pcm_bytes += len(audio)
             self._result_due = None
             if self._quiet_pcm:
                 audio = bytes(self._quiet_pcm) + audio
@@ -622,6 +628,15 @@ class OpenAILiveSession:
                 await self._ws.close()
             finally:
                 if self._start_attempted:
+                    if self._started and self._input_pcm_bytes and not self._audible_pcm_bytes:
+                        _LOGGER.warning(
+                            "GPT Live produced no audible PCM: microphone_bytes=%d "
+                            "provider_pcm_bytes=%d backend_responses=%d; %s",
+                            self._input_pcm_bytes,
+                            self._output_pcm_bytes,
+                            len(self._finished_responses),
+                            self._close_reason or "session ended before speech",
+                        )
                     if self._response_delegations or self._unidentified_delegations or self._ambiguous_backend:
                         self._meter.record_unfinished_live_backend()
                     self._meter.record_live_session(
