@@ -337,7 +337,8 @@ class OpenAILiveSession:
             due = asyncio.get_running_loop().time()
         elif self._delegation_due is None and self._input_ended_at is not None:
             if self._result_due is not None:
-                due = self._result_due
+                # The backend can finish while Assist is still draining the microphone.
+                due = max(self._result_due, self._input_ended_at + _DELEGATED_REPLY_GAP)
             elif self._last_speech is not None:
                 due = max(self._input_ended_at, self._last_speech) + _REPLY_GAP
             else:

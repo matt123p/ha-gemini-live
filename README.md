@@ -150,7 +150,8 @@ Quiet packets neither start a reply nor keep it open; short pauses are kept
 if speech resumes. With no delegated work pending, 1.2 seconds without audible
 output ends the reply whether quiet packets keep arriving or the stream stops.
 The response inactivity setting limits the wait for first speech. Delegation
-gets up to 90 seconds, followed by up to three seconds for a spoken result.
+gets up to 90 seconds. The three-second window for speaking the delegated
+result starts once both the backend work and microphone capture are finished.
 A timeout after an acknowledgment ends the turn without treating that
 acknowledgment as the answer. The socket starts closing at two minutes even
 if a local tool is still unwinding. It collects final usage before releasing

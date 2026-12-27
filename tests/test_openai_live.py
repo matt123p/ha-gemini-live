@@ -741,6 +741,56 @@ async def test_backend_tokens_without_audible_pcm_are_diagnosed(monkeypatch, cap
         turns.clear()
 
 
+async def test_stt_waits_for_delegated_speech_after_microphone_ends(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATED_REPLY_GAP", 0.04)
+    monkeypatch.setattr("gemini_live.openai_live._SILENCE_INTERVAL", 0.01)
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    backend_finished = asyncio.Event()
+
+    class DelayedSpeechSocket(LiveSocket):
+        replied = False
+
+        async def receive(self):
+            message = await super().receive()
+            if json.loads(message.data)["type"] == "response.event":
+                backend_finished.set()
+            return message
+
+        async def send_json(self, event):
+            await super().send_json(event)
+            if not self.replied and event["type"] == "session.input_audio.append" and not any(
+                base64.b64decode(event["audio"])
+            ):
+                self.replied = True
+                self.push("session.output_audio.delta", delta=AUDIO)
+
+    ws = DelayedSpeechSocket()
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe_openai_live=False)
+    mic = MicStream()
+    mic.put(PCM)
+    result = asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.backend("response.completed", response={"id": "backend", "usage": {"total_tokens": 2}})
+        await asyncio.wait_for(backend_finished.wait(), 1)
+        await asyncio.sleep(0.06)  # Core is still waiting for the end of microphone capture.
+        assert not ws.close_sent.is_set()
+        mic.close()
+        speech = await asyncio.wait_for(result, 1)
+        assert speech.text
+        turn = turns.take_voice_turn("chat", speech.text)
+        assert turn and turn.audio
+        async with asyncio.timeout(1):
+            audio = b"".join([chunk async for chunk in turn.audio.async_chunks()])
+        assert audio == resample_24k_to_16k(PCM)
+    finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        client.unload()
+        turns.clear()
+
+
 async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history(monkeypatch):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.035)
     blocked_pcm = b"\x00\x08" * 3200
