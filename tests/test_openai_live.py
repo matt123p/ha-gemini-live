@@ -824,6 +824,103 @@ async def test_output_item_alone_accounts_for_observed_backend_work(when, termin
         assert snapshot["budget_blocked"] == "no"
 
 
+async def test_named_terminal_keeps_call_from_unnamed_response(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    ws = LiveSocket(final_seconds=17)
+    client, _ = _client(ws, budget={"limit_day_tokens": 10})
+    async with client.connect(_config()) as live, contextlib.aclosing(live.receive()) as events:
+        await live.end_audio()
+        ws.push("response.event", event={"type": "response.created", "response": {"id": "action"}})
+        ws.backend("response.output_item.done", delegation_id=None, item={
+            "type": "function_call", "name": "HassTurnOn", "call_id": "once", "arguments": "{}",
+        })
+        ws.backend("response.completed", delegation_id="named", response={
+            "id": "action", "usage": {"total_tokens": 1},
+        })
+        tool, = (await asyncio.wait_for(anext(events), 1)).tool_calls
+        assert tool.call_id == "once"
+        await live.send_tool_responses([LiveToolResponse(tool.name, tool.call_id, {"success": True})])
+        ws.backend("response.completed", delegation_id="named", response={
+            "id": "result", "usage": {"total_tokens": 1},
+        })
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        assert (await asyncio.wait_for(anext(events), 1)).audio == PCM
+        assert (await asyncio.wait_for(anext(events), 1)).turn_complete
+    snapshot = client.meter.snapshot()
+    assert snapshot["day_tokens"] == 2 and snapshot["budget_blocked"] == "no"
+    assert snapshot["function_calls"] == 1
+
+
+@pytest.mark.parametrize("other_has_response_id", [False, True])
+async def test_named_terminal_does_not_take_another_responses_call(other_has_response_id):
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    async with client.connect(_config()) as live, contextlib.aclosing(live.receive()) as events:
+        ws.backend("response.created", delegation_id="other", response={"id": "other-response"})
+        ws.backend("response.created", delegation_id=None, response={"id": "new-response"})
+        for response_id, delegation_id, call_id in (
+            ("other-response" if other_has_response_id else None, "other", "other-call"),
+            ("new-response", None, "new-call"),
+        ):
+            ws.backend("response.output_item.done", delegation_id=delegation_id, response_id=response_id, item={
+                "type": "function_call", "name": "HassTurnOn", "call_id": call_id, "arguments": "{}",
+            })
+        for response_id, delegation_id, call_id in (
+            ("new-response", "new", "new-call"),
+            ("other-response", "other", "other-call"),
+        ):
+            ws.backend("response.completed", delegation_id=delegation_id, response={
+                "id": response_id, "usage": {"total_tokens": 1},
+            })
+            assert [call.call_id for call in (await asyncio.wait_for(anext(events), 1)).tool_calls] == [call_id]
+
+
+async def test_unnamed_known_terminal_does_not_guess_at_another_delegations_call():
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    async with client.connect(_config()) as live, contextlib.aclosing(live.receive()) as events:
+        ws.backend("response.created", delegation_id=None, response={"id": "known"})
+        ws.backend("response.output_item.done", delegation_id="other", item={
+            "type": "function_call", "name": "HassTurnOn", "call_id": "other-call", "arguments": "{}",
+        })
+        ws.backend("response.completed", delegation_id=None, response={
+            "id": "known", "usage": {"total_tokens": 1},
+        })
+        ws.push("session.input_transcript.delta", delta="Keep reading")
+        assert (await asyncio.wait_for(anext(events), 1)).input_transcript == "Keep reading"
+        ws.backend("response.completed", delegation_id="other", response={
+            "id": "other-response", "usage": {"total_tokens": 1},
+        })
+        assert [call.call_id for call in (await asyncio.wait_for(anext(events), 1)).tool_calls] == ["other-call"]
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+async def test_anonymous_item_needs_an_unambiguous_terminal_to_resolve_budget(overlap):
+    ws = LiveSocket(final_seconds=17)
+    client, _ = _client(ws, budget={"limit_day_tokens": 10})
+    async with client.connect(_config()) as live, contextlib.aclosing(live.receive()) as events:
+        if overlap:
+            for name in ("first", "second"):
+                ws.backend("response.created", delegation_id=name, response={"id": name})
+        ws.push("response.event", event={
+            "type": "response.output_item.done",
+            "item": {"type": "function_call", "name": "HassTurnOn", "call_id": "anonymous", "arguments": "{}"},
+        })
+        for name in (("first", "second") if overlap else ("first",)):
+            ws.backend("response.completed", delegation_id=name, response={
+                "id": name, "usage": {"total_tokens": 1},
+            })
+        if overlap:
+            with pytest.raises(OpenAILiveError, match="could not correlate"):
+                await asyncio.wait_for(anext(events), 1)
+        else:
+            assert [call.call_id for call in (await asyncio.wait_for(anext(events), 1)).tool_calls] == ["anonymous"]
+    snapshot = client.meter.snapshot()
+    assert snapshot["voice_seconds"] == 17 and snapshot["unconfirmed_sessions"] == 0
+    assert snapshot["function_calls"] == int(not overlap)
+    assert snapshot["budget_blocked"] == ("yes" if overlap else "no")
+
+
 @pytest.mark.parametrize("mode", ["spoken", "text", "timeout"])
 async def test_real_typed_caller_uses_live_speech_or_exact_backend_and_waits_for_delegation(
     monkeypatch, mode,

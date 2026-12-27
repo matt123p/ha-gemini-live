@@ -179,14 +179,15 @@ class OpenAILiveSession:
         self._confirmed_usage = False
         self._voice_seconds: int | None = None
         self._web_search_calls: set[str] = set()
-        self._tool_calls: dict[str | None, dict[str, LiveToolCall]] = {}
+        self._tool_calls: dict[tuple[str | None, str | None], dict[str, LiveToolCall]] = {}
         self._seen_calls: set[str] = set()
         self._finished_responses: set[str] = set()
         self._response_delegations: dict[str, str | None] = {}
         self._unidentified_delegations: set[str | None] = set()
         self._accounted_delegations: set[str] = set()
         self._seen_output_items: set[str] = set()
-        self._active_delegations: set[str | None] = set()
+        self._continuations: set[str | None] = set()
+        self._ambiguous_backend = False
         self._transcribe_output = False
         self._partial_audio = b""
         self._silence_task: asyncio.Task | None = None
@@ -452,23 +453,41 @@ class OpenAILiveSession:
         else:
             self._unidentified_delegations.add(delegation_id)
         self._accounted_delegations.discard(delegation_id)
-        self._active_delegations.add(delegation_id)
+
+    def _take_response_calls(self, response_id: str, delegation_id: str | None) -> list[LiveToolCall]:
+        """Resolve anonymous items only when this is their sole possible response."""
+        self._response_delegations.pop(response_id, None)
+        calls = self._tool_calls.pop((response_id, None), {})
+        for candidate in {delegation_id, None} & self._unidentified_delegations:
+            unassigned = self._tool_calls.pop((None, candidate), {})
+            self._unidentified_delegations.discard(candidate)
+            if candidate is None:
+                ambiguous = (
+                    bool(self._response_delegations)
+                    or bool(self._unidentified_delegations - {delegation_id})
+                    or bool(self._continuations - {delegation_id, None})
+                )
+            else:
+                ambiguous = any(
+                    known in (candidate, None) for known in self._response_delegations.values()
+                )
+            if ambiguous:
+                self._ambiguous_backend = True
+            else:
+                calls.update(unassigned)
+        return list(calls.values())
 
     def _response_event(self, envelope: dict[str, Any], *, closing: bool = False) -> list[LiveToolCall]:
         event = envelope["event"]
         event_type = event["type"]
         response_id = event.get("response", {}).get("id") or event.get("response_id")
         delegation_id = envelope.get("delegation_id") or self._response_delegations.get(response_id)
-        if delegation_id is None and len(self._active_delegations) == 1:
-            delegation_id = next(iter(self._active_delegations))
         if event_type in ("response.created", "response.in_progress"):
             if response_id in self._finished_responses:
                 return []
             if delegation_id is not None:
                 self._accounted_delegations.discard(delegation_id)
             self._response_delegations[event["response"]["id"]] = delegation_id
-            self._unidentified_delegations.discard(delegation_id)
-            self._active_delegations.add(delegation_id)
             if not closing:
                 self._begin_delegation()
         elif self._text_only and event_type == "response.output_text.delta":
@@ -482,6 +501,13 @@ class OpenAILiveSession:
                 if item_id in self._seen_output_items:
                     return []
                 self._seen_output_items.add(item_id)
+            if response_id is None and delegation_id is None and len(self._response_delegations) == 1:
+                only_response, known_delegation = next(iter(self._response_delegations.items()))
+                if not (
+                    self._unidentified_delegations - {known_delegation, None}
+                    or self._continuations - {known_delegation}
+                ):
+                    response_id, delegation_id = only_response, known_delegation
             if response_id in self._finished_responses or (
                 response_id is None and delegation_id in self._accounted_delegations
             ):
@@ -490,34 +516,45 @@ class OpenAILiveSession:
                 self._response_delegations[response_id] = delegation_id
                 if delegation_id is not None:
                     self._accounted_delegations.discard(delegation_id)
-            elif delegation_id not in self._response_delegations.values():
+            else:
                 self._unidentified_delegations.add(delegation_id)
-            self._active_delegations.add(delegation_id)
             if not closing:
                 self._begin_delegation()
             if not closing and item["type"] == "function_call" and item["call_id"] not in self._seen_calls:
-                self._tool_calls.setdefault(delegation_id, {})[item["call_id"]] = LiveToolCall(
+                # A known Responses ID owns its calls even when the Live ID
+                # is absent or only disclosed on the terminal envelope.
+                key = (response_id, None) if response_id is not None else (None, delegation_id)
+                self._tool_calls.setdefault(key, {})[item["call_id"]] = LiveToolCall(
                     item["name"], item["call_id"], _decode_arguments(item["arguments"])
                 )
         elif event_type in _TERMINAL_RESPONSES:
             response = event["response"]
             if response["id"] in self._finished_responses:
                 return []
+            if delegation_id is None and not self._response_delegations:
+                candidates = self._unidentified_delegations | self._continuations
+                if len(candidates) == 1:
+                    delegation_id = next(iter(candidates))
             self._finished_responses.add(response["id"])
-            self._response_delegations.pop(response["id"], None)
-            self._unidentified_delegations.discard(delegation_id)
+            calls = self._take_response_calls(response["id"], delegation_id)
             self._meter.record_live_backend(response)
-            calls = self._tool_calls.pop(delegation_id, {})
+            self._continuations.discard(delegation_id)
+            if not (self._response_delegations or self._unidentified_delegations):
+                self._continuations.discard(None)
             if not closing and event_type == "response.completed" and calls:
-                self._seen_calls.update(calls)
+                self._seen_calls.update(call.call_id for call in calls if call.call_id is not None)
                 self._text_parts.clear()
-                self._active_delegations.add(delegation_id)
+                self._continuations.add(delegation_id)
                 self._begin_delegation()
-                return list(calls.values())
+                return calls
             if delegation_id is not None:
                 self._accounted_delegations.add(delegation_id)
-            self._active_delegations.discard(delegation_id)
-            if not closing and not self._active_delegations:
+            if not closing and not (
+                self._response_delegations or self._unidentified_delegations or self._continuations
+            ):
+                if self._ambiguous_backend:
+                    self._begin_close("GPT Live could not correlate delegated work")
+                    return []
                 self._delegation_due = None
                 self._schedule_deadline()
                 if self._text_only and event_type == "response.completed" and self._text_parts:
@@ -581,7 +618,7 @@ class OpenAILiveSession:
                 await self._ws.close()
             finally:
                 if self._start_attempted:
-                    if self._response_delegations or self._unidentified_delegations:
+                    if self._response_delegations or self._unidentified_delegations or self._ambiguous_backend:
                         self._meter.record_unfinished_live_backend()
                     self._meter.record_live_session(
                         self._voice_seconds, self._confirmed_usage,
