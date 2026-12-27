@@ -2,15 +2,19 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from homeassistant.const import CONF_LLM_HASS_API
+from homeassistant.helpers import llm
 
 from gemini_live.config_flow import _provider_schema
 from gemini_live.const import (
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_RESPONSE_TIMEOUT,
+    CONF_SEARCH_GROUNDING,
+    CONF_SYSTEM_INSTRUCTION,
     PROVIDER_ELEVENLABS,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
@@ -18,6 +22,7 @@ from gemini_live.const import (
     PROVIDER_QWEN,
 )
 from gemini_live.conversation import (
+    GPTLiveConversationAgent,
     GPTRealtimeConversationAgent,
     GeminiLiveConversationAgent,
 )
@@ -87,6 +92,41 @@ class FollowUpReply(ScriptedSession):
 
 def _calls(*names):
     return [LiveToolCall(name, str(index), {}) for index, name in enumerate(names)]
+
+
+@pytest.mark.parametrize("agent_class", [GeminiLiveConversationAgent, GPTLiveConversationAgent])
+async def test_typed_api_assembly_keeps_default_selection_and_clean_fallback(monkeypatch, agent_class):
+    api = SimpleNamespace(
+        api_prompt="Loaded API prompt",
+        tools=[SimpleNamespace(name="fixture_tool", description="Tool", parameters=None)],
+        custom_serializer=None,
+    )
+    load = AsyncMock(return_value=api)
+    monkeypatch.setattr("gemini_live.conversation._async_load_selected_llm_apis", load)
+    entry = SimpleNamespace(
+        entry_id="test", options={},
+        data={CONF_SYSTEM_INSTRUCTION: "Custom instruction", CONF_SEARCH_GROUNDING: True},
+    )
+    context = object()
+    agent = agent_class(FakeHass(), entry)
+    loaded, tools, prompt = await agent._async_get_llm_api(context)
+    load.assert_awaited_once_with(agent.hass, [llm.LLM_API_ASSIST], context)
+    assert loaded is api
+    assert "fixture_tool" in [tool.name for tool in tools]
+    assert "Loaded API prompt" in prompt
+    assert ("Custom instruction" in prompt) is (agent_class is GeminiLiveConversationAgent)
+
+    entry.options[CONF_LLM_HASS_API] = []
+    without_api = await agent._async_get_llm_api(context)
+    assert load.await_count == 1
+    if agent_class is GeminiLiveConversationAgent:
+        assert "Google Search" in prompt and "Google Search" in without_api[2]
+    del entry.options[CONF_LLM_HASS_API]
+    monkeypatch.setattr(
+        "gemini_live.conversation._format_tools_for_live",
+        Mock(side_effect=ValueError("API tool assembly failed")),
+    )
+    assert await agent._async_get_llm_api(context) == without_api
 
 
 @pytest.mark.parametrize("entity_class,agent_class", PROVIDERS)

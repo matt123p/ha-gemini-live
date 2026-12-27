@@ -78,6 +78,7 @@ from .stt import (
     KEEP_LISTENING_TOOL_NAME,
     _add_end_conversation_instruction,
     _add_end_conversation_tool,
+    _async_call_ha_tool,
     follow_up_only_after_question,
     openai_live_follow_up_enabled,
     _add_search_tool_instruction,
@@ -241,46 +242,19 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     DEFAULT_ENCOURAGE_WEB_SEARCH,
                 )
             )
-        system_instruction = custom_instruction or self.default_system_instruction
-        if self.uses_openai_live:
-            system_instruction = ""
-
-        api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
-        if not api_ids:
-            live_tools = _add_end_conversation_tool(
-                [],
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
+        def assemble(llm_api: llm.APIInstance | None) -> tuple[list[LiveTool], str]:
+            system_instruction = (
+                "" if self.uses_openai_live else custom_instruction or self.default_system_instruction
             )
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=self.supports_search_grounding,
-            )
-            system_instruction = _add_end_conversation_instruction(
-                system_instruction,
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
-            return None, live_tools, system_instruction
-
-        try:
-            llm_api = await _async_load_selected_llm_apis(
-                self.hass, api_ids, llm_context
-            )
-            api_prompt = llm_api.api_prompt
-            if self.uses_openai_live:
-                system_instruction = api_prompt
-            elif custom_instruction:
-                system_instruction = f"{custom_instruction}\n\n{api_prompt}"
-            else:
+            tools = llm_api.tools if llm_api is not None else []
+            if llm_api is not None:
+                api_prompt = llm_api.api_prompt
                 system_instruction = (
-                    self.default_system_instruction + "\n\n" + api_prompt
+                    api_prompt if self.uses_openai_live else f"{system_instruction}\n\n{api_prompt}"
                 )
             system_instruction = _add_search_tool_instruction(
                 system_instruction,
-                llm_api.tools,
+                tools,
                 encourage_web_search,
                 native_search_grounding=self.supports_search_grounding,
             )
@@ -292,47 +266,37 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
             live_tools = _add_end_conversation_tool(
                 _format_tools_for_live(
-                    llm_api.tools,
+                    tools,
                     llm_api.custom_serializer,
                     encourage_web_search and not self.supports_search_grounding,
-                ),
+                ) if llm_api is not None else [],
                 enable_sound_responses=sound_responses_enabled,
                 keep_listening=keep_listening,
             )
 
-            _LOGGER.debug(
-                "Conversation text path loaded %d Home Assistant LLM tools",
-                len(live_tools),
-            )
-            return llm_api, live_tools, system_instruction
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning(
-                "Could not load selected Home Assistant LLM APIs %s for text "
-                "path: %s. Tools will be unavailable.",
-                api_ids,
-                exc,
-            )
-            live_tools = _add_end_conversation_tool(
-                [],
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=self.supports_search_grounding,
-            )
-            system_instruction = _add_end_conversation_instruction(
-                system_instruction,
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
-            return (
-                None,
-                live_tools,
-                system_instruction,
-            )
+            return live_tools, system_instruction
+
+        api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
+        if api_ids:
+            try:
+                llm_api = await _async_load_selected_llm_apis(self.hass, api_ids, llm_context)
+                live_tools, system_instruction = assemble(llm_api)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not load selected Home Assistant LLM APIs %s for text "
+                    "path: %s. Tools will be unavailable.",
+                    api_ids,
+                    exc,
+                )
+            else:
+                _LOGGER.debug(
+                    "Conversation text path loaded %d Home Assistant LLM tools",
+                    len(live_tools),
+                )
+                return llm_api, live_tools, system_instruction
+
+        live_tools, system_instruction = assemble(None)
+        return None, live_tools, system_instruction
 
     async def _async_process_text_live(
         self,
@@ -491,21 +455,10 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                                 f"[Sound: {tool_result['sound']}]"
                                             )
                                             wav_data = pcm_to_wav(pcm, 16000)
-                                elif llm_api is not None:
-                                    try:
-                                        tool_result = await llm_api.async_call_tool(
-                                            llm.ToolInput(
-                                                tool_name=tool_name,
-                                                tool_args=tool_args,
-                                            )
-                                        )
-                                    except Exception as err:  # noqa: BLE001
-                                        _LOGGER.error(
-                                            "Tool %s failed: %s", tool_name, err
-                                        )
-                                        tool_result = {"error": str(err)}
                                 else:
-                                    tool_result = {"error": "HA LLM API not available"}
+                                    tool_result = await _async_call_ha_tool(
+                                        llm_api, tool_name, tool_args, _LOGGER
+                                    )
                                 tool_result = _validate_tool_results(tool_result)
 
                                 _LOGGER.debug(

@@ -520,6 +520,24 @@ def _add_search_tool_instruction(
     return f"{system_instruction}\n\n{instruction}"
 
 
+async def _async_call_ha_tool(
+    llm_api: llm.APIInstance | None,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    logger: logging.Logger,
+) -> Any:
+    """Call an exposed HA tool, leaving cancellation and result validation to callers."""
+    if llm_api is None:
+        return {"error": "HA LLM API not available"}
+    try:
+        return await llm_api.async_call_tool(
+            llm.ToolInput(tool_name=tool_name, tool_args=tool_args)
+        )
+    except Exception as err:  # noqa: BLE001
+        logger.error("Tool %s failed: %s", tool_name, err)
+        return {"error": str(err)}
+
+
 def _validate_tool_results(value: Any) -> Any:
     """Convert HA tool responses to provider JSON, including Core 2026.10."""
     # Older Core versions return a dictionary and have no ToolResult class.
@@ -727,7 +745,8 @@ class LiveModelSTT(SpeechToTextEntity):
 
         llm_api: llm.APIInstance | None = None
         ha_tools: list[llm.Tool] = []
-        system_instruction = custom_instruction or self.default_system_instruction
+        base_instruction = custom_instruction or self.default_system_instruction
+        system_instruction = "" if self.uses_openai_live else base_instruction
         config = {**self.entry.data, **self.entry.options}
         response_inactivity_timeout = float(
             config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
@@ -740,7 +759,6 @@ class LiveModelSTT(SpeechToTextEntity):
             only_after_question &= openai_live_follow_up_enabled(config)
         calibration = None
         gate = None
-        api_prompt = ""
         sensitivity = config.get(CONF_FOLLOW_UP_SENSITIVITY, DEFAULT_FOLLOW_UP_SENSITIVITY)
         if sensitivity != "off":
             if profile is None:
@@ -780,17 +798,15 @@ class LiveModelSTT(SpeechToTextEntity):
                 ha_tools = llm_api.tools
 
                 api_prompt = llm_api.api_prompt
-                if custom_instruction:
-                    system_instruction = f"{custom_instruction}\n\n{api_prompt}"
+                if self.uses_openai_live:
+                    system_instruction = api_prompt
                 else:
-                    system_instruction = (
-                        self.default_system_instruction + "\n\n" + api_prompt
+                    system_instruction = f"{base_instruction}\n\n{api_prompt}"
+                    system_instruction = _add_search_tool_instruction(
+                        system_instruction,
+                        ha_tools,
+                        encourage_web_search and not self.supports_search_grounding,
                     )
-                system_instruction = _add_search_tool_instruction(
-                    system_instruction,
-                    ha_tools,
-                    encourage_web_search and not self.supports_search_grounding,
-                )
                 _LOGGER.debug(
                     "Loaded selected Home Assistant LLM APIs with %d tools",
                     len(ha_tools),
@@ -812,8 +828,6 @@ class LiveModelSTT(SpeechToTextEntity):
                 encourage_web_search,
                 native_search_grounding=True,
             )
-        if self.uses_openai_live:
-            system_instruction = api_prompt
         system_instruction = _add_end_conversation_instruction(
             system_instruction,
             enable_sound_responses=sound_responses_enabled,
@@ -850,10 +864,7 @@ class LiveModelSTT(SpeechToTextEntity):
             voice=voice,
             speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
-            system_instruction=(
-                custom_instruction or self.default_system_instruction
-                if self.uses_openai_live else system_instruction
-            ),
+            system_instruction=base_instruction if self.uses_openai_live else system_instruction,
             backend_context=system_instruction if self.uses_openai_live else "",
             history_key=voice_history_key(
                 conversation_id, device_id, getattr(pipeline_context, "user_id", None)
@@ -1267,22 +1278,10 @@ class LiveModelSTT(SpeechToTextEntity):
                                                     ],
                                                     16000,
                                                 )
-                                elif llm_api is not None:
-                                    try:
-                                        tool_input = llm.ToolInput(
-                                            tool_name=tool_name,
-                                            tool_args=tool_args,
-                                        )
-                                        tool_result = await llm_api.async_call_tool(
-                                            tool_input
-                                        )
-                                    except Exception as err:  # noqa: BLE001
-                                        _LOGGER.error(
-                                            "Tool %s failed: %s", tool_name, err
-                                        )
-                                        tool_result = {"error": str(err)}
                                 else:
-                                    tool_result = {"error": "HA LLM API not available"}
+                                    tool_result = await _async_call_ha_tool(
+                                        llm_api, tool_name, tool_args, _LOGGER
+                                    )
                                 tool_result = _validate_tool_results(tool_result)
 
                                 _LOGGER.debug(
@@ -1484,9 +1483,6 @@ class LiveModelSTT(SpeechToTextEntity):
                 user_text = (
                     "".join(input_transcript_parts).strip() or fallback_user_text
                 )
-                # HA persistently caches TTS audio by message. A per-turn message
-                # prevents it from replaying an earlier live-model audio stream.
-                tts_message = f"{self.tts_placeholder} {turn_id}"
                 turn_profile = profile
                 if calibration is not None:
                     turn_profile = calibration.profile(device_id)
@@ -1502,7 +1498,7 @@ class LiveModelSTT(SpeechToTextEntity):
                     PipelineTurn(
                         conversation_id=conversation_id,
                         user_text=user_text,
-                        assistant_text=tts_message,
+                        assistant_text=fallback_user_text,
                         audio=response_audio_stream,
                         assistant_text_stream=handoff_stream,
                         speech_profile=turn_profile,

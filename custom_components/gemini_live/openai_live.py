@@ -34,7 +34,7 @@ from . import runtime
 from .utils import resample_16k_to_24k
 
 _LOGGER = logging.getLogger(__name__)
-_LIVE_URL = "wss://api.openai.com/v1/live/sessions"
+_WEBSOCKET_URL = "wss://api.openai.com/v1/live/sessions"
 _START_TIMEOUT = 10
 _FINAL_USAGE_TIMEOUT = 2
 _FINAL_MEDIA_BUDGET = 1024 * 1024  # Encoded media bytes plus per-event overhead.
@@ -104,7 +104,7 @@ class OpenAILiveClient:
             raise OpenAILiveError("GPT Live entry was unloaded")
         async with asyncio.timeout(_START_TIMEOUT):
             ws = await self._http_session.ws_connect(
-                _LIVE_URL,
+                _WEBSOCKET_URL,
                 headers={"Authorization": f"Bearer {self.settings[CONF_API_KEY]}"},
                 timeout=ClientWSTimeout(ws_close=0.5),
                 heartbeat=15,
@@ -198,7 +198,6 @@ class OpenAILiveSession:
         self._quiet_pcm = bytearray()
         self._input_pcm_bytes = 0
         self._output_pcm_bytes = 0
-        self._audible_pcm_bytes = 0
         self._response_timeout = DEFAULT_RESPONSE_TIMEOUT
         self._speak_typed_input = False
         self._text_only = False
@@ -436,7 +435,6 @@ class OpenAILiveSession:
                     self._quiet_pcm.extend(audio[:room])
                 return None
             self._last_speech = asyncio.get_running_loop().time()
-            self._audible_pcm_bytes += len(audio)
             self._result_due = None
             if self._quiet_pcm:
                 audio = bytes(self._quiet_pcm) + audio
@@ -629,7 +627,7 @@ class OpenAILiveSession:
                 await self._ws.close()
             finally:
                 if self._start_attempted:
-                    if self._started and self._input_pcm_bytes and not self._audible_pcm_bytes:
+                    if self._started and self._input_pcm_bytes and self._last_speech is None:
                         _LOGGER.warning(
                             "GPT Live produced no audible PCM: microphone_bytes=%d "
                             "provider_pcm_bytes=%d backend_responses=%d; %s",
