@@ -145,12 +145,24 @@ Assistant ends listening); set it to `0` to disable automatic follow-ups.
 use the satellite's usual stop or new-wake controls.
 
 GPT Live has no server event for the end of a spoken response. After microphone
-capture ends, the integration waits for an audio gap with no delegated work
-pending, then sends `session.close`. It forwards any remaining audio and text
-while waiting briefly for final usage, then Home Assistant finishes playing
-the queued audio. The response inactivity timeout and a two-minute session
-limit also bound stalled or continuously active turns. The audio-gap behavior
-and satellite playback timing still need validation on live hardware.
+capture ends, the integration treats PCM below roughly −60 dBFS RMS as quiet.
+Quiet packets neither start a reply nor keep it open; short pauses are kept
+if speech resumes. With no delegated work pending, 1.2 seconds without audible
+output ends the reply whether quiet packets keep arriving or the stream stops.
+The response inactivity setting limits the wait for first speech. Delegation
+gets up to 90 seconds, followed by up to three seconds for a spoken result.
+A timeout after an acknowledgment ends the turn without treating that
+acknowledgment as the answer. The socket starts closing at two minutes even
+if a local tool is still unwinding. It collects final usage before releasing
+buffered trailing audio. The fixed noise floor and these timings still need
+validation against OpenAI's live output and physical satellites.
+
+Short typed requests in an Assist run with matching TTS use OpenAI's
+[reply-aloud path](https://developers.openai.com/api/docs/guides/live-delegation#reply-to-a-typed-message-aloud).
+The exact text is also queued for Responses so delegated tools have the typed
+value. Longer inputs use Responses directly to avoid truncating text to fit
+the voice prompt. Text-only chat returns the backend's text. Assist plays
+usable native audio even when OpenAI does not send captions.
 
 **Local context expiry** defaults to 900 seconds after the last completed
 turn, independently of Home Assistant's chat-session timeout. Set it to `0` to
@@ -170,8 +182,10 @@ tokens, local function calls, and hosted web-search calls separately.
 Unconfirmed sessions are counted separately; if final usage is missing, the last
 reported voice snapshot is a lower bound. GPT Live reserves a request before
 sending `session.start`; a sent start still counts if the acknowledgement is
-lost. Entry budgets can limit new requests
-and delegated tokens; the integration does not estimate GPT Live costs.
+lost. Entry budgets can limit new requests and delegated tokens. If observed
+backend work ends without reported usage, a configured token budget pauses
+new requests while preserving confirmed voice seconds. The integration does
+not estimate GPT Live costs.
 
 ### QwenCloud setup
 

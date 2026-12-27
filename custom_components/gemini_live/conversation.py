@@ -90,7 +90,7 @@ from .stt import (
     _validate_tool_results,
 )
 from .openai import OpenAIRealtimeClient
-from .openai_live import OpenAILiveClient
+from .openai_live import OpenAILiveClient, OpenAILiveError
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
@@ -377,6 +377,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             ),
             tools=live_tools,
             transcribe_output=True,
+            speak_typed_input=self.uses_openai_live and result_stream is not None,
             affective_dialog=bool(
                 config.get(CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG)
             ),
@@ -430,9 +431,10 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
                 )
                 loop = asyncio.get_running_loop()
-                async with asyncio.timeout(timeout) as inactivity:
+                async with asyncio.timeout(None if self.uses_openai_live else timeout) as inactivity:
                     async for response in session.receive():
-                        inactivity.reschedule(loop.time() + timeout)
+                        if not self.uses_openai_live:
+                            inactivity.reschedule(loop.time() + timeout)
                         if response.tool_calls:
                             function_responses = []
                             for call in response.tool_calls:
@@ -553,11 +555,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         except BudgetExceeded as exc:
             return str(exc)
         except TimeoutError:
+            if self.uses_openai_live:
+                session_manager.complete_conversation(conversation_id)
             _LOGGER.error(
                 "[turn=%s] %s text path timed out", turn_id, self.integration_name
             )
             return None
         except Exception as exc:  # noqa: BLE001
+            if self.uses_openai_live and isinstance(exc, OpenAILiveError):
+                session_manager.complete_conversation(conversation_id)
             if user_message := _user_visible_api_error(exc):
                 _report_api_error(
                     self.hass, self.entry, self.integration_domain, user_message
@@ -585,8 +591,13 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
         assistant_text = "".join(text_response_parts)
 
+        if resampler is not None and not sound_selected:
+            resampled_pcm_chunks.append(resampler.flush())
+            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks), resampler.output_rate)
         if not assistant_text:
-            if conversation_ended:
+            if self.uses_openai_live and wav_data and result_stream is not None:
+                assistant_text = "Audio reply."
+            elif conversation_ended:
                 # The model ended the conversation via the end_conversation
                 # tool without producing any text; that is a normal outcome.
                 _LOGGER.debug(
@@ -601,9 +612,6 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
                 return None
 
-        if resampler is not None and not sound_selected:
-            resampled_pcm_chunks.append(resampler.flush())
-            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks), resampler.output_rate)
         if wav_data and result_stream is not None:
             self._bind_audio(turn_store, wav_data, result_stream)
 

@@ -8,7 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from aiohttp import WSMsgType
+from homeassistant.components.assist_pipeline import PipelineEventType
 from homeassistant.components import tts as ha_tts
+from homeassistant.core import Context
 import pytest
 
 from gemini_live.config_flow import _provider_schema
@@ -20,6 +22,7 @@ from gemini_live.openai_live import OpenAILiveClient, OpenAILiveError, voice_his
 from gemini_live.runtime import LiveSessionManager
 from gemini_live.stt import GPTLiveSTT
 from gemini_live.tts import GPTLiveTTS
+from gemini_live.utils import pcm_to_wav, resample_24k_to_16k
 from test_follow_up_handoff import RecordingChatLog
 from test_runtime import _hass_with_pipeline_runs, _pipeline_run
 from test_stt_barge_in import FakeHass, MicStream, _bind_client, _make_entity, _metadata
@@ -32,6 +35,8 @@ def _stub_budget_notifications(monkeypatch):
 
 PCM = b"\x00\x04" * 3200
 AUDIO = base64.b64encode(PCM).decode()
+QUIET_PCM = b"\x10\x00" * 800
+QUIET = base64.b64encode(QUIET_PCM).decode()
 
 
 class LiveSocket:
@@ -554,3 +559,233 @@ async def test_hard_session_limit_closes_even_when_turn_never_finishes(monkeypat
             await asyncio.Event().wait()
     assert ws.closed
     assert ws.close_sent.is_set()
+
+
+def _voice_pipeline(client, monkeypatch, **config):
+    hass = FakeHass()
+    entity, manager, turns = _make_entity(hass, {
+        "api_key": "test-key", "model": "gpt-live-1.2", "voice": "marin",
+        "llm_hass_api": [], **config,
+    }, GPTLiveSTT)
+    manager.close_after_turn = True
+    manager.meter = client.meter
+    _bind_client(entity, client)
+    monkeypatch.setattr(
+        "gemini_live.stt.active_pipeline_context",
+        lambda *_: ("chat", "kitchen", Context(), None),
+    )
+    return hass, entity, manager, turns
+
+
+def _start_voice(entity):
+    mic = MicStream()
+    mic.put(PCM)
+    mic.close()
+    return asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
+
+
+async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.035)
+    ws = LiveSocket()
+    client, _ = _client(ws, response_timeout=0.25)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, response_timeout=0.25)
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.push("session.output_audio.delta", delta=QUIET)
+        await asyncio.sleep(0.06)
+        assert not result.done() and not ws.close_sent.is_set()
+        ws.push("session.input_transcript.delta", delta="Hello")
+        for delta in (AUDIO, QUIET, AUDIO):
+            ws.push("session.output_audio.delta", delta=delta)
+        # Paced silence must not prevent closure, even without a packet gap.
+        for _ in range(12):
+            ws.push("session.output_audio.delta", delta=QUIET)
+            await asyncio.sleep(0.008)
+            if ws.close_sent.is_set():
+                break
+        assert ws.close_sent.is_set()
+        speech = await asyncio.wait_for(result, 1)
+        turn = turns.take_voice_turn("chat", speech.text)
+        assert b"".join([chunk async for chunk in turn.audio.async_chunks()]) == PCM + QUIET_PCM + PCM
+    finally:
+        await manager.async_close_all()
+        client.unload()
+        turns.clear()
+
+
+@pytest.mark.parametrize("finish_backend", [True, False])
+async def test_stt_delegation_has_its_own_deadline_and_quiet_does_not_finish_it(
+    monkeypatch, finish_backend,
+):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATED_REPLY_GAP", 0.15)
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATION_TIMEOUT", 0.22)
+    ws = LiveSocket()
+    client, _ = _client(ws, response_timeout=0.03)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, response_timeout=0.03)
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.push("session.input_transcript.delta", delta="Check the weather")
+        ws.backend("response.created", response={"id": "weather"})
+        ws.push("session.output_audio.delta", delta=AUDIO)  # Audible acknowledgment only.
+        speech = await asyncio.wait_for(result, 1)
+        await asyncio.sleep(0.055)
+        assert not ws.close_sent.is_set()
+        if finish_backend:
+            ws.backend("response.completed", response={"id": "weather", "usage": {"total_tokens": 2}})
+            ws.push("session.output_audio.delta", delta=QUIET)
+            await asyncio.sleep(0.04)
+            assert not ws.close_sent.is_set()
+            ws.push("session.output_audio.delta", delta=AUDIO)
+        await asyncio.wait_for(ws.close_sent.wait(), 1)
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        turn = turns.take_voice_turn("chat", speech.text)
+        audio = b"".join([chunk async for chunk in turn.audio.async_chunks()])
+        assert audio == (PCM + QUIET_PCM + PCM if finish_backend else PCM)
+        assert manager.should_continue_conversation("chat") is finish_backend
+        assert bool(client._history) is finish_backend
+    finally:
+        await manager.async_close_all()
+        client.unload()
+        turns.clear()
+
+
+async def test_live_socket_deadline_does_not_wait_for_resistant_ha_tool(monkeypatch):
+    monkeypatch.setattr("gemini_live.runtime.TURN_SCOPED_SESSION_TIMEOUT", 0.15)
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    ws, next_ws = LiveSocket(final_seconds=17), LiveSocket(final_seconds=3)
+    client, _ = _client(ws, next_ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
+    invoked, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def resistant_tool(_):
+        invoked.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+        return {"success": True}
+
+    call = AsyncMock(side_effect=resistant_tool)
+    api = SimpleNamespace(tools=[], api_prompt="", custom_serializer=None, async_call_tool=call)
+    monkeypatch.setattr("gemini_live.stt._async_load_selected_llm_apis", AsyncMock(return_value=api))
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.backend("response.created", response={"id": "tool"})
+        ws.backend("response.output_item.done", item={
+            "type": "function_call", "name": "HassTurnOn", "call_id": "once", "arguments": "{}",
+        })
+        ws.backend("response.completed", response={"id": "tool", "usage": {"total_tokens": 1}})
+        await asyncio.wait_for(invoked.wait(), 1)
+        await asyncio.wait_for(cancelled.wait(), 1)
+        await asyncio.wait_for(ws.close_sent.wait(), 0.1)
+        assert not result.done()
+        assert client.meter.snapshot()["voice_seconds"] == 17
+        release.set()
+        assert (await asyncio.wait_for(result, 1)).text is None
+        assert [event["type"] for event in ws.sent].count("session.close") == 1
+        assert ws.sent[-1]["type"] == "session.close"
+        assert call.await_count == 1
+
+        follow_up = _start_voice(entity)
+        await asyncio.wait_for(next_ws.started.wait(), 1)
+        next_ws.push("session.input_transcript.delta", delta="Hello again")
+        next_ws.push("session.output_audio.delta", delta=AUDIO)
+        assert (await asyncio.wait_for(follow_up, 1)).text == "Hello again"
+        await asyncio.wait_for(next_ws.close_sent.wait(), 1)
+    finally:
+        release.set()
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        client.unload()
+        turns.clear()
+
+
+@pytest.mark.parametrize("terminal_in_drain", [True, False])
+async def test_unfinished_delegation_marks_budget_unknown_without_losing_voice(terminal_in_drain):
+    ws = LiveSocket(final_seconds=17)
+    client, _ = _client(ws, budget={"limit_day_tokens": 10})
+    async with client.connect(_config()):
+        ws.backend("response.created", response={"id": "lookup"})
+        if terminal_in_drain:
+            for _ in range(2):
+                ws.backend("response.completed", response={"id": "lookup", "usage": {"total_tokens": 2}})
+    snapshot = client.meter.snapshot()
+    assert snapshot["voice_seconds"] == 17 and snapshot["unconfirmed_sessions"] == 0
+    if terminal_in_drain:
+        assert snapshot["day_delegated_responses"] == 1 and snapshot["day_tokens"] == 2
+        assert snapshot["budget_blocked"] == "no"
+    else:
+        assert "day_delegated_responses" not in snapshot
+        assert snapshot["budget_blocked"] == "yes"
+
+
+@pytest.mark.parametrize("mode", ["spoken", "text", "timeout"])
+async def test_real_typed_caller_uses_live_speech_or_exact_backend_and_waits_for_delegation(
+    monkeypatch, mode,
+):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATION_TIMEOUT", 0.2)
+    ws = LiveSocket()
+    client, _ = _client(ws, response_timeout=0.03)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, response_timeout=0.03)
+    agent = GPTLiveConversationAgent(hass, entity.entry)
+    agent.entity_id = "conversation.gpt_live"
+    agent._fire_conversation_entry = lambda *_: None
+    _bind_client(agent, client)
+    context = Context()
+    route = []
+    if mode == "spoken":
+        run = _pipeline_run("typed", conversation_id="chat", started_at="1", context=context)
+        run.events.append(SimpleNamespace(type=PipelineEventType.INTENT_START, data={"conversation_id": "chat"}))
+        hass.data.update(_hass_with_pipeline_runs(run).data)
+        monkeypatch.setattr(
+            "gemini_live.conversation.tts.async_get_stream",
+            lambda *_: SimpleNamespace(engine="tts.live", async_set_message_stream=route.append),
+        )
+        monkeypatch.setattr(
+            "gemini_live.conversation.tts.get_engine_instance",
+            lambda *_: SimpleNamespace(unique_id=f"{entity.entry.entry_id}_tts"),
+        )
+    text = "Find order A0042."
+    log = RecordingChatLog()
+    result = asyncio.create_task(agent._async_handle_message(
+        SimpleNamespace(
+            text=text, language="en", conversation_id="chat", context=context,
+            as_llm_context=lambda _: None,
+        ),
+        log,
+    ))
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.backend("response.created", response={"id": "typed-answer"})
+        await asyncio.sleep(0.06)
+        assert not result.done()
+        typed_item = next(event["item"] for event in ws.sent if event["type"] == "response.item.create")
+        assert typed_item["content"] == [{"type": "input_text", "text": text}]
+        assert any(event["type"] == "session.thinking.append" for event in ws.sent) == (mode == "spoken")
+        assert any(event["type"] == "response.create" for event in ws.sent) == (mode != "spoken")
+        if mode != "timeout":
+            ws.backend("response.output_text.delta", delta="Order A0042 is ready.")
+            ws.backend("response.completed", response={"id": "typed-answer", "usage": {"total_tokens": 2}})
+            if mode == "spoken":
+                ws.push("session.output_audio.delta", delta=AUDIO)
+        answer = await asyncio.wait_for(result, 1)
+        if mode == "spoken":
+            assert log.content == ["Audio reply."]
+            key = await anext(route[0])
+            assert turns.take_audio(key) == pcm_to_wav(resample_24k_to_16k(PCM), 16000)
+            await route[0].aclose()
+        elif mode == "text":
+            assert log.content == ["Order A0042 is ready."]
+        else:
+            assert log.content == [agent.error_response]
+            assert not answer.continue_conversation
+    finally:
+        await manager.async_close_all()
+        client.unload()
+        turns.clear()

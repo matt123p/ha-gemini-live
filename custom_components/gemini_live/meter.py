@@ -193,6 +193,11 @@ class UsageMeter:
         self.check()
         self.add(requests=1, connections=1)
 
+    def record_unfinished_live_backend(self) -> None:
+        """Do not admit new work under a token cap with unmeasured usage."""
+        if any(self.options.get(f"limit_{period}_tokens") for period in PERIODS):
+            self.add(tokens=None)
+
     def record_live_session(
         self, seconds: int | None, finalized: bool, function_calls: int, web_search_calls: int
     ) -> None:

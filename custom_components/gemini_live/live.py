@@ -33,6 +33,7 @@ class LiveConfig:
     use_extended_voices: bool = False
     backend_context: str = ""
     history_key: tuple[str, str, str | None] | None = None
+    speak_typed_input: bool = False
 
 
 @dataclass(slots=True)

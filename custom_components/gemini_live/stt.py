@@ -103,7 +103,7 @@ from .const import (
     SUPPORTED_LANGUAGES,
 )
 from .openai import OpenAIRealtimeClient
-from .openai_live import OpenAILiveClient, voice_history_key
+from .openai_live import OpenAILiveClient, OpenAILiveError, voice_history_key
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
@@ -1432,6 +1432,8 @@ class LiveModelSTT(SpeechToTextEntity):
                     _LOGGER.warning("[turn=%s] receive_responses cancelled", turn_id)
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    if self.uses_openai_live and isinstance(exc, OpenAILiveError):
+                        session_manager.complete_conversation(conversation_id)
                     if _is_connection_closed_ok(exc):
                         connection_closed = True
                         session_manager.retire_session(conversation_id)
@@ -1534,7 +1536,7 @@ class LiveModelSTT(SpeechToTextEntity):
                             _LOGGER.debug("[turn=%s] silent follow-up expired", turn_id)
                             return silent_success()
                         remaining = min(remaining, onset_remaining)
-                    if remaining <= 0:
+                    if not self.uses_openai_live and remaining <= 0:
                         _LOGGER.warning(
                             "[turn=%s] cancelling receive task after %.1fs without response activity",
                             turn_id,
@@ -1550,7 +1552,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         break
                     done, _pending = await asyncio.wait(
                         [send_task, receive_task],
-                        timeout=remaining,
+                        timeout=None if self.uses_openai_live else remaining,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
 
@@ -1610,6 +1612,8 @@ class LiveModelSTT(SpeechToTextEntity):
                         await receive_task
                     except asyncio.CancelledError:
                         pass
+                elif self.uses_openai_live:
+                    await receive_task
                 else:
                     # A closed microphone is not proof that the provider has
                     # finished responding. In particular, a fresh turn after
@@ -1654,6 +1658,10 @@ class LiveModelSTT(SpeechToTextEntity):
                     # call, which would otherwise leak into the next pipeline
                     # run for this conversation.
                     session_manager.retire_session(conversation_id)
+            except asyncio.CancelledError:
+                if self.uses_openai_live:
+                    session_manager.complete_conversation(conversation_id)
+                raise
             finally:
                 tasks: list[asyncio.Task[Any]] = [send_task, receive_task]
                 tasks.append(publish_task)
@@ -1775,6 +1783,8 @@ class LiveModelSTT(SpeechToTextEntity):
 
         def set_final_result(completed_task: asyncio.Task[SpeechResult]) -> None:
             if result_future.done():
+                if not completed_task.cancelled():
+                    completed_task.exception()
                 return
             try:
                 result_future.set_result(completed_task.result())
