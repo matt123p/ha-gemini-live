@@ -11,7 +11,7 @@ import struct
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientTimeout, HttpVersion10, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 from homeassistant.components.assist_pipeline import PipelineEventType
 from homeassistant.components.assist_pipeline.default_pipeline import _DefaultPipelineProcessor
@@ -700,10 +700,16 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
             view = ha_tts.TextToSpeechView(core_tts)
 
             async def get_audio(request):
+                assert request.version == HttpVersion10
                 return await view.get(request, request.match_info["token"])
 
             app.router.add_get(view.url, get_audio)
-            async with TestClient(TestServer(app)) as http, http.get(tts_output["url"]) as response:
+            async with (
+                TestClient(
+                    TestServer(app), version=HttpVersion10, timeout=ClientTimeout(total=5)
+                ) as http,
+                http.get(tts_output["url"], headers={"Connection": "close"}) as response,
+            ):
                 assert response.status == 200 and response.content_type == tts_output["mime_type"]
                 pcm = bytearray()
                 async for chunk, _ in parser.stream_wav(
