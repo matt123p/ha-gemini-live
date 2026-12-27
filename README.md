@@ -126,9 +126,10 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 3. Keep **Assist** selected under **LLM APIs** and [expose the entities](#give-the-model-access-to-home-assistant)
    you want it to control. **Backend model** defaults to `gpt-6-luna`, and
    **Backend instructions** and **Backend reasoning effort** apply to delegated
-   work. Check which effort levels your backend model supports. Enable **OpenAI
-   web search** to let that backend use OpenAI's hosted search tool; it can incur
-   additional charges.
+   work. Check which effort levels your backend model supports. Enable **Web
+   search** to let that backend use OpenAI's hosted search tool; it can incur
+   additional charges. **Transcribe replies** controls whether spoken replies
+   appear as text; native audio plays either way.
 4. Select the matching **GPT Live** conversation, STT and TTS entities in your
    Assist pipeline. Assign it to your existing satellite, including ESPHome and
    Echo Dot Assist/Hassmic installations. No separate STT/TTS services, video,

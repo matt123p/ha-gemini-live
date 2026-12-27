@@ -1,4 +1,4 @@
-"""GPT-Live primary WebSocket and Responses delegation for one Assist turn."""
+"""GPT Live primary WebSocket and Responses delegation for one Assist turn."""
 
 from __future__ import annotations
 
@@ -303,7 +303,7 @@ class OpenAILiveSession:
                 await asyncio.sleep(_SILENCE_INTERVAL)
         except Exception:
             if self.is_open:
-                _LOGGER.debug("Could not keep the GPT-Live audio timeline advancing", exc_info=True)
+                _LOGGER.debug("Could not keep the GPT Live audio timeline advancing", exc_info=True)
                 self._begin_close("GPT Live input audio stopped")
 
     async def send_text(self, text: str) -> None:
@@ -405,7 +405,7 @@ class OpenAILiveSession:
                     break
             elif event_type == "session.closed":
                 self._track_voice(event)
-                raise OpenAILiveError(f"GPT-Live session ended: {event['reason']}")
+                raise OpenAILiveError(f"GPT Live session ended: {event['reason']}")
             elif event_type == "session.usage.updated":
                 self._track_voice(event)
 
@@ -616,13 +616,13 @@ class OpenAILiveSession:
                             remaining_media -= 128 + len(event["delta"].encode())
                             if remaining_media < 0:
                                 # shortcut: cap the tail; revisit if normal finalization reaches it.
-                                _LOGGER.warning("GPT-Live final media exceeded the buffer limit")
+                                _LOGGER.warning("GPT Live final media exceeded the buffer limit")
                                 self._tail_truncated = True
                                 collect_media = False
                             elif media := self._media_event(event):
                                 tail.append(media)
             except (TimeoutError, OpenAILiveError, OSError):
-                _LOGGER.debug("GPT-Live did not confirm session finalization", exc_info=True)
+                _LOGGER.debug("GPT Live did not confirm session finalization", exc_info=True)
             return tail
         finally:
             try:
@@ -662,7 +662,7 @@ class OpenAILiveSession:
     async def _receive(self, *, ignore_error: bool = False) -> dict[str, Any]:
         message = await self._ws.receive()
         if message.type != WSMsgType.TEXT:
-            raise OpenAILiveError(f"GPT-Live WebSocket stopped: {message.type.name}")
+            raise OpenAILiveError(f"GPT Live WebSocket stopped: {message.type.name}")
         event = json.loads(message.data)
         if event["type"] == "error" and not ignore_error:
             error = event["error"]
