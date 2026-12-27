@@ -531,10 +531,14 @@ class OpenAILiveSession:
             response = event["response"]
             if response["id"] in self._finished_responses:
                 return []
-            if delegation_id is None and not self._response_delegations:
-                candidates = self._unidentified_delegations | self._continuations
+            if delegation_id is None and not (self._response_delegations.keys() - {response_id}):
+                candidates = (self._unidentified_delegations - {None}) | self._continuations
                 if len(candidates) == 1:
-                    delegation_id = next(iter(candidates))
+                    candidate = next(iter(candidates))
+                    # The current response is not a competing response. A
+                    # named continuation is stronger evidence than an unrelated item.
+                    if response_id not in self._response_delegations or candidate in self._continuations:
+                        delegation_id = candidate
             self._finished_responses.add(response["id"])
             calls = self._take_response_calls(response["id"], delegation_id)
             self._meter.record_live_backend(response)

@@ -824,8 +824,18 @@ async def test_output_item_alone_accounts_for_observed_backend_work(when, termin
         assert snapshot["budget_blocked"] == "no"
 
 
-async def test_named_terminal_keeps_call_from_unnamed_response(monkeypatch):
+@pytest.mark.parametrize(("created", "completed", "extra"), [
+    (None, {}, None),  # Terminal-only continuation.
+    ({"delegation_id": None}, {"delegation_id": None}, None),
+    ({}, {}, None),  # Delegation ID omitted from both lifecycle envelopes.
+    ({}, {"delegation_id": "named"}, None),  # ID returns at completion.
+    ({"delegation_id": "named"}, {}, None),
+    ({}, {}, "item"),  # Output item has neither ID.
+    ({}, {}, "overlap"),
+])
+async def test_named_terminal_keeps_call_from_unnamed_response(monkeypatch, created, completed, extra):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATION_TIMEOUT", 0.25)
     ws = LiveSocket(final_seconds=17)
     client, _ = _client(ws, budget={"limit_day_tokens": 10})
     async with client.connect(_config()) as live, contextlib.aclosing(live.receive()) as events:
@@ -840,14 +850,31 @@ async def test_named_terminal_keeps_call_from_unnamed_response(monkeypatch):
         tool, = (await asyncio.wait_for(anext(events), 1)).tool_calls
         assert tool.call_id == "once"
         await live.send_tool_responses([LiveToolResponse(tool.name, tool.call_id, {"success": True})])
-        ws.backend("response.completed", delegation_id="named", response={
-            "id": "result", "usage": {"total_tokens": 1},
+        if created is not None:
+            ws.push("response.event", **created, event={"type": "response.created", "response": {"id": "result"}})
+        if extra == "item":
+            ws.push("response.event", event={
+                "type": "response.output_item.done", "item": {"type": "web_search_call", "id": "search"},
+            })
+        elif extra == "overlap":
+            ws.backend("response.created", delegation_id="other", response={"id": "other-result"})
+        ws.push("response.event", **completed, event={
+            "type": "response.completed", "response": {"id": "result", "usage": {"total_tokens": 1}},
         })
+        if extra == "overlap":
+            ws.backend("response.completed", delegation_id="other", response={
+                "id": "other-result", "usage": {"total_tokens": 1},
+            })
         ws.push("session.output_audio.delta", delta=AUDIO)
         assert (await asyncio.wait_for(anext(events), 1)).audio == PCM
-        assert (await asyncio.wait_for(anext(events), 1)).turn_complete
+        if extra == "overlap":
+            with pytest.raises(OpenAILiveError, match="delegated work did not finish"):
+                await asyncio.wait_for(anext(events), 1)
+        else:
+            assert (await asyncio.wait_for(anext(events), 1)).turn_complete
     snapshot = client.meter.snapshot()
-    assert snapshot["day_tokens"] == 2 and snapshot["budget_blocked"] == "no"
+    assert snapshot["day_tokens"] == (3 if extra == "overlap" else 2)
+    assert snapshot["budget_blocked"] == "no"
     assert snapshot["function_calls"] == 1
 
 
