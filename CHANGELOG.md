@@ -4,11 +4,22 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
-- Model replies now use the satellite’s preferred playback rate. Matching
-  PCM passes through unchanged. A streaming polyphase filter reduces hiss
-  when converting rates, including 44.1 or 48 kHz to 16 or 24 kHz. Thanks to
-  [@oerlich](https://github.com/oerlich) for identifying the aliasing and
-  proposing the filter in [PR #36](https://github.com/matt123p/ha-gemini-live/pull/36).
+### Clearer speech at the satellite’s playback rate
+
+Thanks to [@oerlich](https://github.com/oerlich), author of
+[PR #36](https://github.com/matt123p/ha-gemini-live/pull/36), for tracing
+the hiss on “s” sounds to aliasing, proposing a Kaiser-windowed filter and
+testing it on speakers.
+
+- Voice and typed replies now use the satellite’s preferred playback rate.
+  Matching PCM passes through unchanged.
+- A streaming polyphase filter handles every rate conversion, including
+  48 to 24 kHz and 44.1 to 16 kHz. It suppresses aliasing when downsampling
+  and keeps the filter history across audio chunks.
+- Barge-in clears pending audio from the interrupted reply and keeps the
+  same playback rate for the replacement speech or sound cue.
+
+### Voice entities
 
 - Grouped speech-to-text, text-to-speech and conversation entities with
   their entry’s usage sensors. They now have translated names and retain
