@@ -409,7 +409,8 @@ async def test_sound_tool_plays_cue_without_model_speech(
         assert turn is not None
 
         async def consume():
-            return b"".join([chunk async for chunk in turn.audio.async_chunks()])
+            target = 16000 if barge_in or enabled else 24000
+            return b"".join([chunk async for chunk in turn.audio.async_chunks(target)])
 
         consumer = asyncio.create_task(consume())
         if enabled:
@@ -510,10 +511,7 @@ async def test_typed_sound_response_and_invalid_sound_fallback(
             assert session.tool_responses[0].response["success"]
         else:
             assert response == "Fallback speech"
-            stream = PCMStreamResampler()
-            assert turns.take_audio(response) == pcm_to_wav(
-                stream.process(AUDIO_A, 48000) + stream.flush()
-            )
+            assert turns.take_audio(response) == pcm_to_wav(AUDIO_A, 48000)
             assert "error" in session.tool_responses[0].response
         assert (
             manager.should_continue_conversation("conversation-1")
@@ -658,7 +656,7 @@ async def test_barge_in_keeps_microphone_forwarding_after_reply(
     assert turn is not None
     assert turn.assistant_text_stream is not None
 
-    chunks = [chunk async for chunk in turn.audio.async_chunks()]
+    chunks = [chunk async for chunk in turn.audio.async_chunks(16000)]
     assert chunks == [resample_24k_to_16k(AUDIO_B)]
     assert resample_24k_to_16k(AUDIO_A) != resample_24k_to_16k(AUDIO_B)
     assert scripted_client.captured_config.support_barge_in is True

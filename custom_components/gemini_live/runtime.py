@@ -18,6 +18,7 @@ from homeassistant.core import Context, HomeAssistant
 from .live import LiveClient, LiveConfig, LiveSession
 from .meter import BudgetExceeded, MeteredTurn, UsageMeter
 from .speech_gate import SpeechProfile
+from .utils import PCMStreamResampler
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,7 +66,8 @@ class AudioStream:
         pause_before_consumer: bool = True,
     ) -> None:
         """Initialize an audio stream."""
-        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[bytes, int | None] | None] = asyncio.Queue()
+        self.sample_rate: int | None = None
         self._finished = False
         self._on_cancel = on_cancel
         self._max_buffer_bytes = max(1, max_buffer_bytes)
@@ -79,7 +81,7 @@ class AudioStream:
         self._can_produce.set()
         self._interrupt_callbacks: set[Callable[[], None]] = set()
 
-    async def add_chunk(self, chunk: bytes) -> None:
+    async def add_chunk(self, chunk: bytes, sample_rate: int | None = None) -> None:
         """Add one PCM audio chunk, pausing while the buffer is full.
 
         Backpressure keeps the queued output small so a barge-in
@@ -98,7 +100,8 @@ class AudioStream:
         if self._finished:
             return
         self._buffered_bytes += len(chunk)
-        self._queue.put_nowait(chunk)
+        self.sample_rate = sample_rate or self.sample_rate
+        self._queue.put_nowait((chunk, self.sample_rate))
 
     def finish(self) -> None:
         """Signal that no more audio chunks will arrive."""
@@ -117,6 +120,7 @@ class AudioStream:
         if self._finished:
             return
 
+        self.sample_rate = None
         for callback in tuple(self._interrupt_callbacks):
             callback()
 
@@ -129,7 +133,7 @@ class AudioStream:
                 break
             if chunk is not None:
                 discarded_chunks += 1
-                discarded_bytes += len(chunk)
+                discarded_bytes += len(chunk[0])
         self._buffered_bytes = 0
         self._can_produce.set()
         if discarded_chunks:
@@ -148,18 +152,28 @@ class AudioStream:
 
         return unsubscribe
 
-    async def async_chunks(self) -> AsyncGenerator[bytes]:
-        """Yield buffered and future PCM chunks."""
+    async def async_chunks(self, output_rate: int | None = None) -> AsyncGenerator[bytes]:
+        """Convert native PCM only once the consumer knows its playback rate."""
+        converter = PCMStreamResampler(output_rate) if output_rate else None
+        unsubscribe = self.subscribe_interrupt(converter.reset) if converter else None
         consumed = False
         self._backpressure = True
         try:
-            while (chunk := await self._queue.get()) is not None:
+            while (item := await self._queue.get()) is not None:
+                chunk, rate = item
                 self._buffered_bytes -= len(chunk)
                 if self._buffered_bytes < self._max_buffer_bytes:
                     self._can_produce.set()
-                yield chunk
+                if converter:
+                    chunk = converter.process(chunk, rate or output_rate)
+                if chunk:
+                    yield chunk
             consumed = True
+            if converter and (tail := converter.flush()):
+                yield tail
         finally:
+            if unsubscribe:
+                unsubscribe()
             if not consumed and self._on_cancel is not None:
                 self._on_cancel()
 

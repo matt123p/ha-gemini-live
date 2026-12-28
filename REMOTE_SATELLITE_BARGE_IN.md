@@ -82,7 +82,12 @@ across interruptions, discard its pending old-response audio before invoking
 the callback, and yield only replacement audio afterward. Because the live path
 bypasses Core's normal audio conversion, the engine must advertise and honor
 the requested format, sample rate, channel count, and sample width. ESPHome
-currently requests 16 kHz, mono, 16-bit PCM WAV, which `ha-gemini-live` emits.
+currently requests 16 kHz, mono, 16-bit PCM WAV. Other satellites can set
+`preferred_sample_rate` independently of the microphone rate. For example,
+a 24 kHz request passes 24 kHz speech through unchanged and converts a
+48 kHz reply directly to 24 kHz. The same output rate applies to replacement
+speech and sound cues. Without a preferred rate, live barge-in playback
+defaults to 16 kHz and ordinary streaming uses the model rate when known.
 
 ESPHome playback starts at `INTENT_PROGRESS` for interruptible streams, using
 the token supplied at `RUN_START`, only when the device advertises both speaker
@@ -268,8 +273,9 @@ Test with response transcription both enabled and disabled.
 - The satellite purges old buffered playback at the interruption boundary.
 - No intermediate `TTS_STREAM_END` or ESPHome completion is reported.
 - Replacement audio starts with reset timing and is not clipped.
-- Audio with a mismatched rate, channel count, or sample width is rejected
-  rather than silently converted in the live path.
+- The WAV header and PCM match the requested playback rate. Invalid rates,
+  non-mono audio and sample widths other than 16 bits are rejected on the
+  interruptible path.
 - The final stream end produces the normal playback-completed indication.
 - Enabling barge-in does not enable response transcription.
 - Repeated interruptions do not leak tasks, callbacks, buffers, or response

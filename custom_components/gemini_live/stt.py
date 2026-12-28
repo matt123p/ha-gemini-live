@@ -115,10 +115,7 @@ from .runtime import (
 )
 from .speech_gate import SpeechCalibration, SpeechGate
 from .meter import BudgetExceeded
-from .utils import (
-    PCMStreamResampler,
-    set_detailed_logging,
-)
+from .utils import set_detailed_logging
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -897,13 +894,6 @@ class LiveModelSTT(SpeechToTextEntity):
             lambda: session_manager.cancel_conversation(self.hass, conversation_id),
             pause_before_consumer=not (transcribe_output or only_after_question),
         )
-        # Barge-in playback and the bundled 16 kHz sound cues need 16 kHz.
-        # Otherwise match the 24 kHz WAV header in TTS, passing through
-        # the usual 24 kHz model audio unchanged.
-        native_rate_output = not support_barge_in and not sound_responses_enabled
-        response_audio_resampler = PCMStreamResampler(
-            24000 if native_rate_output else 16000
-        )
         response_text_stream = TextStream() if transcribe_output else None
 
         # The placeholder must carry the turn id: Home Assistant caches TTS
@@ -1118,7 +1108,6 @@ class LiveModelSTT(SpeechToTextEntity):
                             # Discard queued output audio but keep the Home
                             # Assistant stream open.
                             response_audio_stream.interrupt()
-                            response_audio_resampler.reset()
                             replacement_response_pending = True
                             text_response_parts.clear()
                             _LOGGER.debug(
@@ -1192,7 +1181,6 @@ class LiveModelSTT(SpeechToTextEntity):
                                             sound_selected = True
                                             replacement_response_pending = False
                                             response_audio_stream.interrupt()
-                                            response_audio_resampler.reset()
                                             text_response_parts.clear()
                                             label = f"[Sound: {tool_result['sound']}]"
                                             text_response_parts.append(label)
@@ -1209,7 +1197,8 @@ class LiveModelSTT(SpeechToTextEntity):
                                                     pcm[
                                                         offset : offset
                                                         + OPTIMAL_STREAM_CHUNK_SIZE
-                                                    ]
+                                                    ],
+                                                    16000,
                                                 )
                                 elif llm_api is not None:
                                     try:
@@ -1286,9 +1275,10 @@ class LiveModelSTT(SpeechToTextEntity):
                             audio_response_chunk_count += 1
                             audio_response_bytes += len(response.audio)
                             await response_audio_stream.add_chunk(
-                                response_audio_resampler.process(
-                                    response.audio, response.audio_sample_rate
-                                )
+                                response.audio,
+                                response.audio_sample_rate
+                                or response_audio_stream.sample_rate
+                                or 24000,
                             )
                             first_audio.set()
 
@@ -1345,9 +1335,6 @@ class LiveModelSTT(SpeechToTextEntity):
                                     turn_id,
                                 )
                                 continue
-                            await response_audio_stream.add_chunk(
-                                response_audio_resampler.flush()
-                            )
                             session_manager.set_turn_complete(conversation_id)
                             if support_barge_in and first_audio.is_set():
                                 # The provider turn is complete, but Home
@@ -1384,9 +1371,6 @@ class LiveModelSTT(SpeechToTextEntity):
                         _LOGGER.warning(
                             "[turn=%s] live-model connection closed normally",
                             turn_id,
-                        )
-                        await response_audio_stream.add_chunk(
-                            response_audio_resampler.flush()
                         )
                         return
                     elif user_message := self._api_error_message(exc):

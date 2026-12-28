@@ -4,9 +4,9 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
-- Reduced hiss on speech when converting model replies to 16 kHz. The
-  streaming polyphase filter also handles other PCM sample rates reported
-  by Gemini and ElevenLabs, including 44.1 and 48 kHz. Thanks to
+- Model replies now use the satellite’s preferred playback rate. Matching
+  PCM passes through unchanged. A streaming polyphase filter reduces hiss
+  when converting rates, including 44.1 or 48 kHz to 16 or 24 kHz. Thanks to
   [@oerlich](https://github.com/oerlich) for identifying the aliasing and
   proposing the filter in [PR #36](https://github.com/matt123p/ha-gemini-live/pull/36).
 

@@ -18,7 +18,11 @@ from custom_components.gemini_live.const import (
 )
 from custom_components.gemini_live.runtime import AudioStream, TurnStore
 from custom_components.gemini_live.tts import GeminiLiveTTS
-from custom_components.gemini_live.utils import pcm_to_wav, streaming_wav_header
+from custom_components.gemini_live.utils import (
+    PCMStreamResampler,
+    pcm_to_wav,
+    streaming_wav_header,
+)
 
 
 @dataclass
@@ -123,11 +127,12 @@ async def test_barge_in_remains_compatible_with_legacy_core(
 
 
 @pytest.mark.asyncio
-async def test_interruptible_tts_rejects_non_native_audio() -> None:
-    """Do not label native 16 kHz audio as a satellite's different requested rate."""
+@pytest.mark.parametrize("value", [0, "invalid", -16000, 500000])
+async def test_interruptible_tts_rejects_invalid_rate(value) -> None:
+    """Reject invalid playback rates before consuming the response."""
     entity = _make_tts(barge_in=True, audio=AudioStream())
-    request = SimpleNamespace(options={"preferred_sample_rate": 48000})
-    with pytest.raises(HomeAssistantError, match="16 kHz"):
+    request = SimpleNamespace(options={"preferred_sample_rate": value})
+    with pytest.raises(HomeAssistantError, match="sample rate"):
         await entity.async_stream_tts_audio(request)
 
 
@@ -227,3 +232,85 @@ async def test_closing_tts_cancels_live_audio_and_message_drain() -> None:
     cancelled.assert_called_once()
     audio.interrupt()
     request.on_audio_interrupt.assert_not_called()
+
+
+@pytest.mark.parametrize("barge_in", [True, False])
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        (48000, 24000),
+        (44100, 24000),
+        (16000, 24000),
+        (24000, 24000),
+        (48000, 48000),
+        (24000, 44100),
+        (44100, 16000),
+    ],
+)
+async def test_satellite_playback_rate(source, target, barge_in):
+    audio = AudioStream()
+    pcm = bytes(range(256)) * 12
+    await audio.add_chunk(pcm[:103], source)
+    await audio.add_chunk(pcm[103:])
+    audio.finish()
+    entity = _make_tts(barge_in=barge_in, audio=audio)
+    request = SimpleNamespace(
+        message_gen=_message_gen(), options={"preferred_sample_rate": str(target)}
+    )
+    response = await entity.async_stream_tts_audio(request)
+    header, *chunks = [chunk async for chunk in response.data_gen]
+    assert header == streaming_wav_header(target)
+    if source == target:
+        assert chunks == [pcm[:103], pcm[103:]]
+    else:
+        converter = PCMStreamResampler(target)
+        assert b"".join(chunks) == converter.process(pcm, source) + converter.flush()
+
+
+async def test_native_rate_when_satellite_does_not_request_conversion():
+    audio = AudioStream()
+    await audio.add_chunk(b"native", 48000)
+    audio.finish()
+    entity = _make_tts(barge_in=False, audio=audio)
+    request = SimpleNamespace(message_gen=_message_gen(), options={})
+    response = await entity.async_stream_tts_audio(request)
+    assert [chunk async for chunk in response.data_gen] == [
+        streaming_wav_header(48000),
+        b"native",
+    ]
+
+
+async def test_interruption_discards_pending_filter_tail():
+    audio = AudioStream()
+    await audio.add_chunk(b"\x10\x20" * 480, 48000)
+    entity = _make_tts(barge_in=True, audio=audio)
+    request = SimpleNamespace(
+        message_gen=_message_gen(), options={"preferred_sample_rate": 24000}
+    )
+    response = await entity.async_stream_tts_audio(request)
+    assert await anext(response.data_gen) == streaming_wav_header(24000)
+    assert await anext(response.data_gen)
+    audio.interrupt()
+    await audio.add_chunk(b"replacement!", 24000)
+    audio.finish()
+    assert [chunk async for chunk in response.data_gen] == [b"replacement!"]
+
+
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_cached_audio_uses_playback_rate(barge_in):
+    entity = _make_tts(barge_in=barge_in, audio=AudioStream())
+    store = TurnStore()
+    entity.hass.data[DOMAIN][entity.entry.entry_id][GEMINI_TURN_STORE_KEY] = store
+    message = "-- gemini live --"
+    options = {"preferred_sample_rate": 24000}
+    for streaming in (False, True):
+        store.add_audio(message, pcm_to_wav(bytes(9600), 48000))
+        if streaming:
+            request = SimpleNamespace(message_gen=_message_gen(), options=options)
+            response = await entity.async_stream_tts_audio(request)
+            data = b"".join([chunk async for chunk in response.data_gen])
+        else:
+            _, data = await entity.async_get_tts_audio(message, "en", options)
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            assert wav.getframerate() == 24000
+            assert wav.readframes(wav.getnframes()) == bytes(4800)

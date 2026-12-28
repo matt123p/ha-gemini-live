@@ -349,7 +349,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
         text_response_parts: list[str] = []
         audio_response_chunk_count = 0
-        resampler = PCMStreamResampler()
+        resampler = None
         resampled_pcm_chunks: list[bytes] = []
         wav_data = b""
         sound_selected = False
@@ -471,6 +471,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                             text_response_parts.append(response.text)
                         if response.audio and not sound_selected:
                             audio_response_chunk_count += 1
+                            # Cache the native WAV until the playback rate is known.
+                            if resampler is None:
+                                resampler = PCMStreamResampler(
+                                    response.audio_sample_rate or 24000
+                                )
                             resampled_pcm_chunks.append(
                                 resampler.process(
                                     response.audio, response.audio_sample_rate
@@ -542,9 +547,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
                 return None
 
-        if audio_response_chunk_count and not sound_selected:
+        if resampler is not None and not sound_selected:
             resampled_pcm_chunks.append(resampler.flush())
-            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks))
+            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks), resampler.output_rate)
         turn_store.add_audio(assistant_text, wav_data)
 
         _LOGGER.warning(
