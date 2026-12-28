@@ -826,7 +826,6 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
     """Configure a realtime voice provider."""
 
     VERSION = 1
-    MINOR_VERSION = 2
 
     async def async_step_user(self, user_input=None):
         """Select the live model provider."""
