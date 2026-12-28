@@ -1033,7 +1033,8 @@ class LiveModelSTT(SpeechToTextEntity):
             async def send_audio() -> None:
                 nonlocal audio_sent, last_response_activity
                 try:
-                    first_chunk = True
+                    # The onset gate above already unwrapped this provider's WAV.
+                    first_chunk = not self.uses_openai_live
                     audio_buffer = bytearray()
                     diagnostics_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
                     pcm_for_diag: list[bytes] = []

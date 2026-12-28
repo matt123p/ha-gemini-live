@@ -31,7 +31,7 @@ from gemini_live.openai_live import OpenAILiveClient, OpenAILiveError, voice_his
 from gemini_live.runtime import LiveSessionManager, active_pipeline_context
 from gemini_live.stt import GPTLiveSTT
 from gemini_live.tts import GPTLiveTTS
-from gemini_live.utils import pcm_to_wav, resample_24k_to_16k
+from gemini_live.utils import pcm_to_wav, resample_16k_to_24k, resample_24k_to_16k
 from test_follow_up_handoff import RecordingChatLog
 from test_runtime import _hass_with_pipeline_runs, _pipeline_run
 from test_stt_barge_in import FakeHass, MicStream, _bind_client, _make_entity, _metadata
@@ -717,6 +717,32 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        client.unload()
+        turns.clear()
+
+
+async def test_wav_onset_sends_pcm_without_unwrapping_it_again(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
+    pcm = b"RIFFdata" + bytes(4) + PCM
+    mic = MicStream()
+    mic.put(pcm_to_wav(pcm, 16000))
+    mic.close()
+    result = asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        await asyncio.wait_for(result, 1)
+        await asyncio.wait_for(asyncio.gather(*hass.background_tasks), 1)
+        chunks = (
+            base64.b64decode(event["audio"])
+            for event in ws.sent if event["type"] == "session.input_audio.append"
+        )
+        assert b"".join(chunk for chunk in chunks if any(chunk)) == resample_16k_to_24k(pcm)
+    finally:
+        await manager.async_close_all()
         client.unload()
         turns.clear()
 
