@@ -40,21 +40,20 @@ The integration deliberately bends that arrangement:
    the microphone audio to the selected realtime provider.
 2. In the same live turn, the model transcribes the user, calls any required Home
    Assistant Assist tools, and starts producing native audio.
-3. The conversation entity binds a unique audio key to that Assist run's TTS
-   stream, separately from any displayed transcript. Earlier replies and other
-   satellites cannot match the audio key by speaking the same words.
+3. The conversation entity passes a provider-specific, per-turn placeholder through
+   Home Assistant. The unique ID prevents Home Assistant's
+   persistent TTS cache from replaying audio from an earlier turn.
 4. The matching TTS entity doesn't actually perform Text-to-speech but instead
    streams the native audio directly from the live model.
 
 This design avoids sending the request through separate STT, LLM, and TTS cloud
 calls.
 
-Except for GPT Live, connections are kept open per Home Assistant conversation ID.
+Most live connections are kept open per Home Assistant conversation ID.
 Follow-up turns in the same conversation reuse the existing Live session, while
 a new conversation receives a separate session. Home Assistant expires inactive
 conversation sessions after its configured chat-session timeout, at which point
-the matching Live connection is closed. [GPT Live](#openai-gpt-live-setup)
-opens one connection per turn and retains recent text context locally.
+the matching Live connection is closed.
 
 The shared pipeline talks to a provider-neutral live session contract. Google
 Gemini SDK details live in `gemini.py`, OpenAI WebSocket details in
@@ -117,88 +116,16 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 
 ### OpenAI GPT Live setup
 
-1. Create an OpenAI project API key for an account with billing and access to
-   [`gpt-live-1.2`](https://developers.openai.com/api/docs/models/gpt-live-1.2)
-   and your chosen Responses model. A ChatGPT subscription does not provide API credits.
-2. Add **Gemini Live**, choose **OpenAI GPT Live**, and enter the key. Pick a voice
-   (`marin` by default), set **Speech eagerness**, and optionally customize the
-   **System instruction** for the voice model.
-3. Keep **Assist** selected under **LLM APIs** and [expose the entities](#give-the-model-access-to-home-assistant)
-   you want it to control. **Backend model** defaults to `gpt-6-luna`, and
-   **Backend instructions** and **Backend reasoning effort** apply to delegated
-   work. Check which effort levels your backend model supports. Enable **Web
-   search** to let that backend use OpenAI's hosted search tool; it can incur
-   additional charges. **Transcribe replies** controls whether spoken replies
-   appear as text; native audio plays either way.
-4. Select the matching **GPT Live** conversation, STT and TTS entities in your
-   Assist pipeline. Assign it to your existing satellite, including ESPHome and
-   Echo Dot Assist/Hassmic installations. No separate STT/TTS services, video,
-   or firmware changes are needed. The standard pipeline uses Home Assistant's
-   voice activity detection and plays OpenAI's native audio.
+1. Follow the OpenAI API-key and billing instructions above.
+2. Add **Gemini Live**, choose **OpenAI GPT Live**, and enter the key. The defaults
+   are `gpt-live-1.2`, the `marin` voice, and `gpt-6-luna` for delegated work.
+3. Keep **Assist** selected under **LLM APIs** for Home Assistant control and use
+   the matching **GPT Live** conversation, STT, and TTS entities in your pipeline.
 
-GPT Live uses OpenAI's dedicated [Live WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets?api=live)
-and [Responses delegation](https://developers.openai.com/api/docs/guides/live-delegation).
-It waits locally for speech or typed input before opening a session. Each
-follow-up opens a fresh session only if the caller speaks. **Follow-up listening
-timeout** is 9 seconds by default (or stops earlier if the satellite or Home
-Assistant ends listening); set it to `0` to disable automatic follow-ups.
-**Follow-up only after a question** remains available. To interrupt a reply,
-use the satellite's usual stop or new-wake controls.
-
-GPT Live has no server event for the end of a spoken response. After microphone
-capture ends, the integration treats PCM below roughly −60 dBFS RMS as quiet.
-Quiet packets neither start a reply nor keep it open; short pauses are kept
-if speech resumes. With no delegated work pending, 1.2 seconds without audible
-output ends the reply whether quiet packets keep arriving or the stream stops.
-The response inactivity setting limits the wait for first speech. Delegation
-gets up to 90 seconds. The three-second window for speaking the delegated
-result starts once both the backend work and microphone capture are finished.
-A timeout after an acknowledgment ends the turn without treating that
-acknowledgment as the answer. The socket starts closing at two minutes even
-if a local tool is still unwinding. It collects final usage before releasing
-buffered trailing audio. The fixed noise floor and these timings still need
-validation against OpenAI's live output and physical satellites.
-
-Short typed requests in an Assist run with matching TTS use OpenAI's
-[reply-aloud path](https://developers.openai.com/api/docs/guides/live-delegation#reply-to-a-typed-message-aloud).
-The exact text is also queued for Responses so delegated tools have the typed
-value. Longer inputs use Responses directly to avoid truncating text to fit
-the voice prompt. Text-only chat returns the backend's text. Assist plays
-usable native audio even when OpenAI does not send captions.
-
-If a satellite is silent, check the Assist run trace and Home Assistant logs.
-`GPT Live produced no audible PCM` reports whether OpenAI sent no PCM
-(`provider_pcm_bytes=0`) or only PCM below the speech threshold. Backend tokens
-can be reported in either case. If the run reaches `tts-end`, check for
-`audio/wav` (or `audio/x-wav`) and look for a playback or HTTP fetch error.
-GPT Live defaults to 16 kHz, 16-bit mono PCM for standard ESPHome speakers.
-Playback uses the satellite's requested rate, such as 48 kHz WAV for Hassmic's
-HTTP playback. Use the same GPT Live integration entry
-for STT, conversation and TTS. Omit the audio URL/token and transcripts
-when sharing diagnostics.
-
-**Local context expiry** defaults to 900 seconds after the last completed
-turn, independently of Home Assistant's chat-session timeout. Set it to `0` to
-disable recall. The integration seeds each fresh session with short transcripts
-from up to eight recent turns. Voice history is scoped to the satellite and
-Home Assistant user when available; people speaking to the same anonymous
-satellite share that context. Without a device ID, and for typed chat, context
-is scoped to the Home Assistant conversation ID and user. History lives only
-in memory and is cleared by an integration reload or restart. The integration
-doesn't request OpenAI session recording.
-
-OpenAI bills active voice by the second and bills Responses tokens and hosted
-tools separately. See [Live session pricing](https://developers.openai.com/api/docs/pricing#live-session-duration)
-and [voice usage and costs](https://developers.openai.com/api/docs/guides/voice-latency-cost?api=live).
-The Diagnostics sensors report billed voice seconds, delegated Responses
-tokens, local function calls, and hosted web-search calls separately.
-Unconfirmed sessions are counted separately; if final usage is missing, the last
-reported voice snapshot is a lower bound. GPT Live reserves a request before
-sending `session.start`; a sent start still counts if the acknowledgement is
-lost. Entry budgets can limit new requests and delegated tokens. If observed
-backend work ends without reported usage, a configured token budget pauses
-new requests while preserving confirmed voice seconds. The integration does
-not estimate GPT Live costs.
+GPT Live opens a fresh connection after speech or typed input and keeps recent
+context locally for follow-ups. OpenAI bills active voice time separately from
+[delegated work](https://developers.openai.com/api/docs/guides/live-delegation);
+see [Live session pricing](https://developers.openai.com/api/docs/pricing#live-session-duration).
 
 ### QwenCloud setup
 
@@ -448,7 +375,7 @@ upgrade to the latest version.
 
 | Option | Description |
 | --- | --- |
-| Provider | Google Gemini Live, OpenAI GPT Live, OpenAI GPT Realtime, QwenCloud, Amazon Nova Sonic, or ElevenLabs Agents. Existing entries default to Gemini. |
+| Provider | Google Gemini Live, OpenAI GPT Live, OpenAI GPT Realtime, QwenCloud, or ElevenLabs Agents. Existing entries default to Gemini. |
 | API key | API key for the selected provider, used for every live connection. |
 | Live model | Provider-specific Realtime model used for voice and typed conversations. |
 | Voice | Provider-specific built-in voice used for native audio responses. |
@@ -568,7 +495,7 @@ Use all three together in the same pipeline:
 1. Open **Settings > Voice assistants**.
 2. Create a new assistant, or edit a dedicated experimental assistant.
 3. Set **Conversation agent** to the configured **Gemini Live**, **GPT Realtime**,
-   **GPT Live**, **Qwen Realtime**, **Amazon Nova Sonic**, or **ElevenLabs Agents** entity.
+   **GPT Live**, **Qwen Realtime**, or **ElevenLabs Agents** entity.
 4. Turn **off** Prefer handling commands locally.
 5. Select the matching provider entry for **Speech-to-text**.
 6. Select the matching provider entry for **Text-to-speech**.
