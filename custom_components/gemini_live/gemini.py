@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import re
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -23,6 +24,15 @@ from .const import (
 )
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
 from .usage import gemini_usage
+
+
+def _pcm_rate(mime_type: str | None) -> int | None:
+    """Read the PCM rate when supplied, ignoring malformed metadata."""
+    match = re.search(r';\s*rate\s*=\s*"?(\d{1,6})"?\s*(?:;|$)', mime_type or "", re.I)
+    if match and 1000 <= (rate := int(match[1])) <= 384000:
+        return rate
+    return None
+
 
 _SUPPORTED_SCHEMA_KEYS = {
     "type",
@@ -285,7 +295,12 @@ class GeminiLiveSession:
                             if part.text:
                                 yield LiveEvent(text=part.text)
                             if part.inline_data and part.inline_data.data:
-                                yield LiveEvent(audio=part.inline_data.data)
+                                yield LiveEvent(
+                                    audio=part.inline_data.data,
+                                    audio_sample_rate=_pcm_rate(
+                                        getattr(part.inline_data, "mime_type", None)
+                                    ),
+                                )
                     if content.output_transcription and content.output_transcription.text:
                         yield LiveEvent(
                             output_transcript=content.output_transcription.text

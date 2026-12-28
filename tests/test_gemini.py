@@ -643,3 +643,23 @@ async def test_barge_in_listener_waits_after_normal_completion_and_can_be_cancel
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled()
+
+
+@pytest.mark.parametrize(
+    ("mime_type", "rate"),
+    [
+        ("audio/pcm;rate=48000", 48000),
+        ('audio/pcm; channels=1; RATE="44100"', 44100),
+        ("audio/pcm;rate=invalid", None),
+        ("audio/pcm;rate=0", None),
+        (None, None),
+    ],
+)
+async def test_reply_sample_rate(mime_type, rate):
+    blob = SimpleNamespace(data=b"pcm", mime_type=mime_type)
+    turn = SimpleNamespace(parts=[SimpleNamespace(text=None, inline_data=blob)])
+    sdk = _FakeSDKSession(
+        [_sdk_response(_server_content(model_turn=turn, turn_complete=True))]
+    )
+    events = await _collect(GeminiLiveSession(sdk, support_barge_in=False))
+    assert events[0] == LiveEvent(audio=b"pcm", audio_sample_rate=rate)

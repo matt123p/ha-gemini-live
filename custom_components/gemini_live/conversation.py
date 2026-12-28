@@ -92,7 +92,7 @@ from .elevenlabs import ElevenLabsAgentsClient
 from .device import entry_device_info
 from .runtime import AudioStream, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
-from .utils import pcm_to_wav, resample_24k_to_16k
+from .utils import PCMStreamResampler, pcm_to_wav
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -348,7 +348,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         )
 
         text_response_parts: list[str] = []
-        audio_response_chunks: list[bytes] = []
+        audio_response_chunk_count = 0
+        resampler = PCMStreamResampler()
         resampled_pcm_chunks: list[bytes] = []
         wav_data = b""
         sound_selected = False
@@ -469,13 +470,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                         if response.text and not sound_selected:
                             text_response_parts.append(response.text)
                         if response.audio and not sound_selected:
-                            audio_response_chunks.append(response.audio)
+                            audio_response_chunk_count += 1
                             resampled_pcm_chunks.append(
-                                resample_24k_to_16k(response.audio)
-                            )
-                            wav_data = pcm_to_wav(
-                                b"".join(resampled_pcm_chunks),
-                                16000,
+                                resampler.process(
+                                    response.audio, response.audio_sample_rate
+                                )
                             )
                         if response.output_transcript and not sound_selected:
                             text_response_parts.append(response.output_transcript)
@@ -483,7 +482,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                         if response.turn_complete:
                             if (
                                 native_audio_model
-                                and not audio_response_chunks
+                                and not audio_response_chunk_count
                                 and not sound_selected
                             ):
                                 _LOGGER.warning(
@@ -543,13 +542,16 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
                 return None
 
+        if audio_response_chunk_count and not sound_selected:
+            resampled_pcm_chunks.append(resampler.flush())
+            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks))
         turn_store.add_audio(assistant_text, wav_data)
 
         _LOGGER.warning(
             "[turn=%s] conversation text path complete text_chars=%d audio_chunks=%d wav_bytes=%d elapsed=%.3fs",
             turn_id,
             len(assistant_text),
-            len(audio_response_chunks),
+            audio_response_chunk_count,
             len(wav_data),
             time.monotonic() - started_at,
         )

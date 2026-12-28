@@ -75,6 +75,7 @@ class LiveEvent:
     usage: dict[str, int] | None = None
     usage_id: str | None = None
     usage_snapshot: bool = False
+    audio_sample_rate: int | None = None
 
 
 class LiveSession(Protocol):

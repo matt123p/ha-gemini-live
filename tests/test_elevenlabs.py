@@ -198,10 +198,22 @@ async def test_configure_overrides_prompt_model_and_voice():
     assert session.is_open
 
 
+async def test_alternate_pcm_output_rate():
+    metadata = json.loads(json.dumps(METADATA))
+    metadata["conversation_initiation_metadata_event"]["agent_output_audio_format"] = (
+        "pcm_44100"
+    )
+    session = ElevenLabsAgentsSession(
+        Socket([metadata, audio(b"pcm", "Ok."), agent_response("Ok.")])
+    )
+    await session.async_configure(config())
+    assert [e.audio_sample_rate for e in await collect(session) if e.audio] == [44100]
+
+
 async def test_configure_rejects_an_agent_with_other_audio_formats():
     metadata = json.loads(json.dumps(METADATA))
     metadata["conversation_initiation_metadata_event"]["agent_output_audio_format"] = (
-        "pcm_16000"
+        "ulaw_8000"
     )
     session = ElevenLabsAgentsSession(Socket([metadata]))
     with pytest.raises(ElevenLabsAgentsError, match="reconfigure"):

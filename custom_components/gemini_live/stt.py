@@ -116,7 +116,7 @@ from .runtime import (
 from .speech_gate import SpeechCalibration, SpeechGate
 from .meter import BudgetExceeded
 from .utils import (
-    PCM24kTo16kStreamResampler,
+    PCMStreamResampler,
     set_detailed_logging,
 )
 
@@ -897,11 +897,13 @@ class LiveModelSTT(SpeechToTextEntity):
             lambda: session_manager.cancel_conversation(self.hass, conversation_id),
             pause_before_consumer=not (transcribe_output or only_after_question),
         )
-        response_audio_resampler = PCM24kTo16kStreamResampler()
         # Barge-in playback and the bundled 16 kHz sound cues need 16 kHz.
-        # Otherwise keep the model's native 24 kHz audio and let Core convert
-        # it for the consumer, which preserves the voice's high frequencies.
+        # Otherwise match the 24 kHz WAV header in TTS, passing through
+        # the usual 24 kHz model audio unchanged.
         native_rate_output = not support_barge_in and not sound_responses_enabled
+        response_audio_resampler = PCMStreamResampler(
+            24000 if native_rate_output else 16000
+        )
         response_text_stream = TextStream() if transcribe_output else None
 
         # The placeholder must carry the turn id: Home Assistant caches TTS
@@ -1284,9 +1286,9 @@ class LiveModelSTT(SpeechToTextEntity):
                             audio_response_chunk_count += 1
                             audio_response_bytes += len(response.audio)
                             await response_audio_stream.add_chunk(
-                                response.audio
-                                if native_rate_output
-                                else response_audio_resampler.process(response.audio)
+                                response_audio_resampler.process(
+                                    response.audio, response.audio_sample_rate
+                                )
                             )
                             first_audio.set()
 
@@ -1622,7 +1624,6 @@ class LiveModelSTT(SpeechToTextEntity):
 
         response_text = "".join(text_response_parts)
         input_transcript = "".join(input_transcript_parts).strip()
-        all_audio_24k_len = audio_response_bytes
 
         if connection_closed and not first_audio.is_set() and not response_text:
             _LOGGER.warning(
@@ -1635,7 +1636,7 @@ class LiveModelSTT(SpeechToTextEntity):
             _LOGGER.warning(
                 "STT: live-model audio ready: text=%d chars, raw_audio=%d bytes",
                 len(response_text),
-                all_audio_24k_len,
+                audio_response_bytes,
             )
         else:
             _LOGGER.warning("STT: No audio response received from the live model")

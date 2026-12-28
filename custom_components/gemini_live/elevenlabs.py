@@ -8,7 +8,7 @@ system instruction, LLM, voice, and tools are applied per conversation through
 conversation overrides.
 
 Protocol: https://elevenlabs.io/docs/eleven-agents/api-reference/eleven-agents/websocket
-Audio is raw mono PCM16: 16 kHz input, 24 kHz output.
+Audio is raw mono PCM16: 16 kHz input, 24 kHz output by default.
 """
 
 from __future__ import annotations
@@ -404,6 +404,7 @@ class ElevenLabsAgentsSession:
         self._ws = websocket
         self._on_tools_rejected = on_tools_rejected
         self._transcribe_output = True
+        self._output_rate = 24000
         self.conversation_id: str | None = None
         self.last_outgoing = "none"
         # Whether the current user turn already got a response. Until then,
@@ -452,9 +453,13 @@ class ElevenLabsAgentsSession:
             kind = event.get("type")
             if kind == "conversation_initiation_metadata":
                 metadata = event.get("conversation_initiation_metadata_event", {})
+                output = re.fullmatch(
+                    r"pcm_(\d{4,6})", metadata.get("agent_output_audio_format") or ""
+                )
                 if (
                     metadata.get("user_input_audio_format") != _INPUT_FORMAT
-                    or metadata.get("agent_output_audio_format") != _OUTPUT_FORMAT
+                    or not output
+                    or not 1000 <= int(output[1]) <= 384000
                 ):
                     raise ElevenLabsAgentsError(
                         "The ElevenLabs agent uses unexpected audio formats "
@@ -462,6 +467,7 @@ class ElevenLabsAgentsSession:
                         f"{metadata.get('agent_output_audio_format')} out); "
                         "reconfigure the integration to repair the agent"
                     )
+                self._output_rate = int(output[1])
                 self.conversation_id = metadata.get("conversation_id")
                 return
             if kind == "ping":
@@ -593,7 +599,7 @@ class ElevenLabsAgentsSession:
                     (audio_event.get("alignment") or {}).get("chars") or ()
                 )
                 if audio:
-                    yield LiveEvent(audio=audio)
+                    yield LiveEvent(audio=audio, audio_sample_rate=self._output_rate)
                 if final_text is not None and aligned_chars >= len(final_text):
                     final_text, aligned_chars, audio_received = None, 0, False
                     yield self._turn_complete()
