@@ -23,7 +23,13 @@ import pytest
 
 from gemini_live import async_unload_entry
 from gemini_live.config_flow import _provider_schema
-from gemini_live.const import DOMAIN, OPENAI_LIVE_CLIENT_KEY, PROVIDER_OPENAI, PROVIDER_OPENAI_LIVE
+from gemini_live.const import (
+    DOMAIN,
+    OPENAI_LIVE_CLIENT_KEY,
+    OPENAI_SYSTEM_INSTRUCTION,
+    PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
+)
 from gemini_live.conversation import GPTLiveConversationAgent
 from gemini_live.live import LiveConfig, LiveTool, LiveToolResponse
 from gemini_live.meter import BudgetExceeded, USAGE_OPTIONS, UsageMeter
@@ -502,6 +508,7 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
     mic.close()
     await asyncio.wait_for(ws.started.wait(), 1)
     settings = ws.sent[0]["session"]
+    assert settings["instructions"].startswith(OPENAI_SYSTEM_INSTRUCTION)
     assert any(
         tool["name"] == "keep_listening" for tool in settings["delegation"]["responses"]["tools"]
     ) == bool(follow_up_timeout)
@@ -1301,7 +1308,13 @@ async def test_real_typed_caller_uses_live_speech_or_exact_backend_and_waits_for
     monkeypatch.setattr("gemini_live.openai_live._DELEGATION_TIMEOUT", 0.2)
     ws = LiveSocket()
     client, _ = _client(ws, response_timeout=0.03)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, response_timeout=0.03)
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, response_timeout=0.03, llm_hass_api=["assist"],
+    )
+    tool_context = "The satellite is in the kitchen."
+    monkeypatch.setattr("gemini_live.conversation._async_load_selected_llm_apis", AsyncMock(
+        return_value=SimpleNamespace(api_prompt=tool_context, tools=[], custom_serializer=None),
+    ))
     agent = GPTLiveConversationAgent(hass, entity.entry)
     agent.entity_id = "conversation.gpt_live"
     agent._fire_conversation_entry = lambda *_: None
@@ -1331,6 +1344,10 @@ async def test_real_typed_caller_uses_live_speech_or_exact_backend_and_waits_for
     ))
     try:
         await asyncio.wait_for(ws.started.wait(), 1)
+        settings = ws.sent[0]["session"]
+        assert settings["instructions"].startswith(OPENAI_SYSTEM_INSTRUCTION)
+        assert tool_context not in settings["instructions"]
+        assert tool_context in settings["delegation"]["responses"]["instructions"]
         ws.backend("response.created", response={"id": "typed-answer"})
         await asyncio.sleep(0.06)
         assert not result.done()

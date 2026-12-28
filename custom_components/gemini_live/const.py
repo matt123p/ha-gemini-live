@@ -161,11 +161,6 @@ OPENAI_SYSTEM_INSTRUCTION = (
     "avoid unnecessary background, repetition, and conversational filler. Give "
     "more detail when the user asks for it or when the task genuinely needs it."
 )
-OPENAI_LIVE_SYSTEM_INSTRUCTION = (
-    "You are a Home Assistant voice assistant. Speak in the user's language. "
-    "Give a concise, natural spoken reply and ask a question only when you need "
-    "more information. Lead with the answer or the confirmed outcome."
-)
 
 ELEVENLABS_SYSTEM_INSTRUCTION = (
     f"{DEFAULT_SYSTEM_INSTRUCTION}\n\n"

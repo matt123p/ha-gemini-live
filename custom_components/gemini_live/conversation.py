@@ -54,7 +54,6 @@ from .const import (
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
     OPENAI_LIVE_CLIENT_KEY,
-    OPENAI_LIVE_SYSTEM_INSTRUCTION,
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
@@ -219,9 +218,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         self,
         llm_context: llm.LLMContext,
     ) -> tuple[llm.APIInstance | None, list[LiveTool], str]:
-        """Load HA Assist tools and the final live-model instruction."""
+        """Load HA Assist tools and their instructions for the model that calls them."""
         config = {**self.entry.data, **self.entry.options}
-        custom_instruction = config.get(CONF_SYSTEM_INSTRUCTION, "")
+        base_instruction = config.get(CONF_SYSTEM_INSTRUCTION) or self.default_system_instruction
         sound_responses_enabled = bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
@@ -243,17 +242,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
             )
         def assemble(llm_api: llm.APIInstance | None) -> tuple[list[LiveTool], str]:
-            system_instruction = (
-                "" if self.uses_openai_live else custom_instruction or self.default_system_instruction
-            )
             tools = llm_api.tools if llm_api is not None else []
-            if llm_api is not None:
-                api_prompt = llm_api.api_prompt
-                system_instruction = (
-                    api_prompt if self.uses_openai_live else f"{system_instruction}\n\n{api_prompt}"
-                )
             system_instruction = _add_search_tool_instruction(
-                system_instruction,
+                llm_api.api_prompt if llm_api is not None else "",
                 tools,
                 encourage_web_search,
                 native_search_grounding=self.supports_search_grounding,
@@ -274,6 +265,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 keep_listening=keep_listening,
             )
 
+            if not self.uses_openai_live:
+                system_instruction = f"{base_instruction}\n\n{system_instruction.lstrip()}"
             return live_tools, system_instruction
 
         api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
@@ -318,7 +311,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             _LOGGER.error("Credentials not configured for %s", self.integration_name)
             return None
 
-        llm_api, live_tools, system_instruction = await self._async_get_llm_api(
+        llm_api, live_tools, tool_instruction = await self._async_get_llm_api(
             user_input.as_llm_context(self.integration_domain)
         )
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
@@ -332,9 +325,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=(
                 config.get(CONF_SYSTEM_INSTRUCTION) or self.default_system_instruction
-                if self.uses_openai_live else system_instruction
+                if self.uses_openai_live else tool_instruction
             ),
-            backend_context=system_instruction if self.uses_openai_live else "",
+            backend_context=tool_instruction if self.uses_openai_live else "",
             history_key=(
                 ("chat", conversation_id, user_input.context.user_id)
                 if self.uses_openai_live else None
@@ -745,10 +738,11 @@ class GPTLiveConversationAgent(LiveModelConversationAgent):
     integration_name = "GPT Live"
     conversation_event = "gpt_live_conversation_entry"
     uses_openai_live = True
-    default_system_instruction = OPENAI_LIVE_SYSTEM_INSTRUCTION
+    default_system_instruction = OPENAI_SYSTEM_INSTRUCTION
     error_response = "Sorry, I could not get a response from GPT Live."
 
     async def _async_create_client(self, api_key: str) -> OpenAILiveClient:
+        """Reuse the entry adapter so typed and spoken turns share its lifecycle."""
         return self.hass.data[self.integration_domain][self.entry.entry_id][OPENAI_LIVE_CLIENT_KEY]
 
 

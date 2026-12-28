@@ -249,6 +249,8 @@ class OpenAILiveSession:
             tools.append({"type": "web_search"})
         instructions = (
             f"{config.system_instruction}\n\n"
+            "Speak in the user's language. Ask a question only when you need more "
+            "information. "
             "Delegate Home Assistant actions, state lookups, and requests to end or "
             "continue listening to the backend. Let the backend use its tools; wait for "
             "its result before reporting an outcome. Keep quiet until there is a request "

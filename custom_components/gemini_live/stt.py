@@ -83,7 +83,6 @@ from .const import (
     OPENAI_SYSTEM_INSTRUCTION,
     OPENAI_LIVE_CLIENT_KEY,
     OPENAI_LIVE_FOLLOW_UP_TIMEOUT,
-    OPENAI_LIVE_SYSTEM_INSTRUCTION,
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
@@ -746,7 +745,7 @@ class LiveModelSTT(SpeechToTextEntity):
         llm_api: llm.APIInstance | None = None
         ha_tools: list[llm.Tool] = []
         base_instruction = custom_instruction or self.default_system_instruction
-        system_instruction = "" if self.uses_openai_live else base_instruction
+        tool_instruction = ""
         config = {**self.entry.data, **self.entry.options}
         response_inactivity_timeout = float(
             config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
@@ -797,16 +796,12 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
                 ha_tools = llm_api.tools
 
-                api_prompt = llm_api.api_prompt
-                if self.uses_openai_live:
-                    system_instruction = api_prompt
-                else:
-                    system_instruction = f"{base_instruction}\n\n{api_prompt}"
-                    system_instruction = _add_search_tool_instruction(
-                        system_instruction,
-                        ha_tools,
-                        encourage_web_search and not self.supports_search_grounding,
-                    )
+                tool_instruction = _add_search_tool_instruction(
+                    llm_api.api_prompt,
+                    ha_tools,
+                    not self.uses_openai_live and encourage_web_search
+                    and not self.supports_search_grounding,
+                )
                 _LOGGER.debug(
                     "Loaded selected Home Assistant LLM APIs with %d tools",
                     len(ha_tools),
@@ -822,14 +817,14 @@ class LiveModelSTT(SpeechToTextEntity):
             _LOGGER.debug("No Home Assistant LLM APIs selected")
 
         if self.supports_search_grounding:
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
+            tool_instruction = _add_search_tool_instruction(
+                tool_instruction,
                 [],
                 encourage_web_search,
                 native_search_grounding=True,
             )
-        system_instruction = _add_end_conversation_instruction(
-            system_instruction,
+        tool_instruction = _add_end_conversation_instruction(
+            tool_instruction,
             enable_sound_responses=sound_responses_enabled,
             keep_listening=only_after_question,
         )
@@ -857,15 +852,18 @@ class LiveModelSTT(SpeechToTextEntity):
             "[turn=%s] provider client created tool_count=%d system_instruction_chars=%d",
             turn_id,
             len(live_tools),
-            len(system_instruction),
+            len(base_instruction) + len(tool_instruction),
         )
         live_config = LiveConfig(
             model=model,
             voice=voice,
             speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
-            system_instruction=base_instruction if self.uses_openai_live else system_instruction,
-            backend_context=system_instruction if self.uses_openai_live else "",
+            system_instruction=(
+                base_instruction if self.uses_openai_live
+                else f"{base_instruction}\n\n{tool_instruction.lstrip()}"
+            ),
+            backend_context=tool_instruction if self.uses_openai_live else "",
             history_key=voice_history_key(
                 conversation_id, device_id, getattr(pipeline_context, "user_id", None)
             ) if self.uses_openai_live else None,
@@ -1975,7 +1973,7 @@ class GPTLiveSTT(LiveModelSTT):
     uses_openai_live = True
     transcribe_config_key = CONF_TRANSCRIBE
     default_transcribe = False
-    default_system_instruction = OPENAI_LIVE_SYSTEM_INSTRUCTION
+    default_system_instruction = OPENAI_SYSTEM_INSTRUCTION
 
     def _effective_support_barge_in(self) -> bool:
         # A standard Assist turn keeps Core's end-of-command VAD.
