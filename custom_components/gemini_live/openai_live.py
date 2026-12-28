@@ -16,13 +16,13 @@ from aiohttp import ClientSession, ClientWebSocketResponse, ClientWSTimeout, WSM
 
 from .const import (
     CONF_API_KEY,
-    CONF_LIVE_BACKEND_INSTRUCTIONS,
-    CONF_LIVE_BACKEND_MODEL,
-    CONF_LIVE_CONTEXT_EXPIRY,
-    CONF_LIVE_REASONING_EFFORT,
-    CONF_LIVE_SPEECH_EAGERNESS,
-    CONF_LIVE_WEB_SEARCH,
+    CONF_BACKEND_INSTRUCTIONS,
+    CONF_BACKEND_MODEL,
+    CONF_CONTEXT_EXPIRY,
     CONF_RESPONSE_TIMEOUT,
+    CONF_SPEECH_EAGERNESS,
+    CONF_THINKING_LEVEL,
+    CONF_WEB_SEARCH,
     DEFAULT_RESPONSE_TIMEOUT,
     OPENAI_LIVE_BACKEND_MODEL,
     OPENAI_LIVE_CONTEXT_EXPIRY,
@@ -94,7 +94,7 @@ class OpenAILiveClient:
         self.meter = meter
         self._unloaded = False
         self._sessions: dict[OpenAILiveSession, asyncio.Event] = {}
-        self._expiry = settings.get(CONF_LIVE_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY)
+        self._expiry = settings.get(CONF_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY)
         self._history: OrderedDict[
             tuple[str, str, str | None], tuple[deque, asyncio.TimerHandle]
         ] = OrderedDict()
@@ -234,7 +234,7 @@ class OpenAILiveSession:
         self._transcribe_output = config.transcribe_output
         self._speak_typed_input = config.speak_typed_input
         self._response_timeout = float(settings.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT))
-        web_search = settings.get(CONF_LIVE_WEB_SEARCH, False)
+        web_search = settings.get(CONF_WEB_SEARCH, False)
         tools = [
             {
                 "type": "function",
@@ -262,17 +262,17 @@ class OpenAILiveSession:
         if web_search:
             instructions += " Delegate requests that need up-to-date web information."
         responses = {
-            "model": settings.get(CONF_LIVE_BACKEND_MODEL) or OPENAI_LIVE_BACKEND_MODEL,
+            "model": settings.get(CONF_BACKEND_MODEL) or OPENAI_LIVE_BACKEND_MODEL,
             "instructions": "\n\n".join(filter(None, (
                 _BACKEND_INSTRUCTIONS,
                 config.backend_context,
-                settings.get(CONF_LIVE_BACKEND_INSTRUCTIONS),
+                settings.get(CONF_BACKEND_INSTRUCTIONS),
             ))),
             "tools": tools,
             "tool_choice": "auto",
             "parallel_tool_calls": False,
         }
-        if effort := settings.get(CONF_LIVE_REASONING_EFFORT):
+        if effort := settings.get(CONF_THINKING_LEVEL):
             responses["reasoning"] = {"effort": effort}
         self._meter.reserve_live_start()
         self._start_attempted = True
@@ -282,7 +282,7 @@ class OpenAILiveSession:
             "input": messages,
             "store": False,
             "audio": {"format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": config.voice}},
-            "speech_eagerness": settings.get(CONF_LIVE_SPEECH_EAGERNESS, "medium"),
+            "speech_eagerness": settings.get(CONF_SPEECH_EAGERNESS, "medium"),
             "delegation": {"type": "responses", "responses": responses},
         })
         event = await self._receive()

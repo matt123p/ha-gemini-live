@@ -111,20 +111,20 @@ def test_provider_forms_keep_live_and_realtime_distinct():
     live = _provider_schema(PROVIDER_OPENAI_LIVE)({"api_key": "key"})
     assert live["model"] == "gpt-live-1.2"
     assert live["voice"] == "marin"
-    assert live["live_backend_model"] == "gpt-6-luna"
-    assert live["live_speech_eagerness"] == "medium"
-    assert not live["live_web_search"]
+    assert live["backend_model"] == "gpt-6-luna"
+    assert live["speech_eagerness"] == "medium"
+    assert not live["web_search"]
     assert "support_barge_in" not in live
     realtime = _provider_schema(PROVIDER_OPENAI)({"api_key": "key"})
     assert realtime["model"].startswith("gpt-realtime")
-    assert "live_backend_model" not in realtime
+    assert "backend_model" not in realtime
 
 
 async def test_live_wire_configuration_and_native_audio():
     ws = LiveSocket()
     client, http = _client(
-        ws, live_backend_model="gpt-6-sol", live_backend_instructions="Ask for confirmation.",
-        live_speech_eagerness="low", live_reasoning_effort="high", live_web_search=True,
+        ws, backend_model="gpt-6-sol", backend_instructions="Ask for confirmation.",
+        speech_eagerness="low", thinking_level="high", web_search=True,
     )
     tool = LiveTool("HassTurnOn", "Turn on a light", {"type": "object"})
     async with client.connect(_config(tools=[tool], backend_context="Use the satellite's area.")) as live:
@@ -442,7 +442,7 @@ async def test_start_rejection_closes_transport_without_sending_input():
 async def test_transcripts_survive_new_ha_ids_but_stay_scoped_and_expire(monkeypatch):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
     sockets = [LiveSocket() for _ in range(5)]
-    client, _ = _client(*sockets, live_context_expiry=0.15)
+    client, _ = _client(*sockets, context_expiry=0.15)
     first_key = voice_history_key("expired HA chat", "kitchen", "alice")
     new_key = voice_history_key("new HA chat", "kitchen", "alice")
     try:
@@ -483,9 +483,9 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
     hass = FakeHass()
     entity, manager, turns = _make_entity(hass, {
         "api_key": "k", "model": "gpt-live-1.2", "voice": "marin",
-        "follow_up_only_after_question": True, "live_follow_up_timeout": follow_up_timeout,
+        "follow_up_only_after_question": True, "follow_up_timeout": follow_up_timeout,
         "llm_hass_api": [],
-        "transcribe_openai_live": transcribe_output,
+        "transcribe": transcribe_output,
     }, GPTLiveSTT)
     manager.close_after_turn = True
     ws = LiveSocket()
@@ -569,7 +569,7 @@ async def test_identical_display_prefixes_cannot_cross_satellite_audio(monkeypat
     hass = FakeHass()
     entity, manager, turns = _make_entity(hass, {
         "api_key": "k", "model": "gpt-live-1.2", "voice": "marin",
-        "transcribe_openai_live": True, "llm_hass_api": [],
+        "transcribe": True, "llm_hass_api": [],
     }, GPTLiveSTT)
     manager.close_after_turn = True
     sockets = [LiveSocket(), LiveSocket()]
@@ -787,7 +787,7 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
     ws = LiveSocket()
     client, _ = _client(ws)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe_openai_live=False)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe=False)
     ffmpeg_bin = shutil.which("ffmpeg")
     if rate == 48000 and ffmpeg_bin is None:
         pytest.skip("ffmpeg is required for Core to render Hassmic's 48 kHz WAV")
@@ -934,7 +934,7 @@ async def test_stt_waits_for_delegated_speech_after_microphone_ends(monkeypatch)
 
     ws = DelayedSpeechSocket()
     client, _ = _client(ws)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe_openai_live=False)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe=False)
     mic = MicStream()
     mic.put(PCM)
     result = asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))

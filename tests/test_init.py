@@ -7,9 +7,39 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_components import gemini_live
 from custom_components.gemini_live import async_setup_entry, conversation, stt, tts
 from custom_components.gemini_live.const import CONF_SUPPORT_BARGE_IN, DOMAIN
 from custom_components.gemini_live.device import entry_device_info
+
+
+async def test_migrate_gpt_live_settings_in_data_and_options():
+    entry = SimpleNamespace(
+        version=1,
+        minor_version=1,
+        data={
+            "provider": "openai_live", "live_reasoning_effort": "high",
+            "live_follow_up_timeout": 0, "transcribe_openai_live": True,
+        },
+        options={
+            "live_reasoning_effort": "minimal", "live_web_search": False,
+            "backend_model": "selected", "live_backend_model": "legacy",
+        },
+    )
+    updates = {}
+    hass = SimpleNamespace(config_entries=SimpleNamespace(
+        async_update_entry=lambda _entry, **kwargs: updates.update(kwargs)
+    ))
+
+    assert await gemini_live.async_migrate_entry(hass, entry)
+    assert updates["minor_version"] == 2
+    assert updates["data"] == {
+        "provider": "openai_live", "thinking_level": "high",
+        "follow_up_timeout": 0, "transcribe": True,
+    }
+    assert updates["options"] == {
+        "thinking_level": "minimal", "web_search": False, "backend_model": "selected",
+    }
 
 
 @pytest.mark.parametrize(

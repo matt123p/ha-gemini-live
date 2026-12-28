@@ -23,33 +23,32 @@ from .const import (
     CONF_AWS_REGION,
     CONF_AWS_SECRET_ACCESS_KEY,
     CONF_AWS_SESSION_TOKEN,
+    CONF_BACKEND_INSTRUCTIONS,
+    CONF_BACKEND_MODEL,
+    CONF_CONTEXT_EXPIRY,
     CONF_DETAILED_LOGGING,
     CONF_ELEVENLABS_AGENT_ID,
     CONF_ENCOURAGE_WEB_SEARCH,
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_FOLLOW_UP_SENSITIVITY,
-    CONF_LIVE_BACKEND_INSTRUCTIONS,
-    CONF_LIVE_BACKEND_MODEL,
-    CONF_LIVE_CONTEXT_EXPIRY,
-    CONF_LIVE_FOLLOW_UP_TIMEOUT,
-    CONF_LIVE_REASONING_EFFORT,
-    CONF_LIVE_SPEECH_EAGERNESS,
-    CONF_LIVE_WEB_SEARCH,
+    CONF_FOLLOW_UP_TIMEOUT,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
+    CONF_SPEECH_EAGERNESS,
     CONF_SPEECH_LANGUAGE,
     CONF_SUPPORT_BARGE_IN,
     CONF_SYSTEM_INSTRUCTION,
     CONF_THINKING_LEVEL,
+    CONF_TRANSCRIBE,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
-    CONF_TRANSCRIBE_OPENAI_LIVE,
     CONF_TRANSCRIBE_NOVA,
     CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
+    CONF_WEB_SEARCH,
     DEFAULT_AFFECTIVE_DIALOG,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
@@ -340,7 +339,7 @@ def _provider_schema(
         if is_qwen
         else CONF_TRANSCRIBE_GPT
         if is_openai
-        else CONF_TRANSCRIBE_OPENAI_LIVE
+        else CONF_TRANSCRIBE
         if is_openai_live
         else CONF_TRANSCRIBE_NOVA
         if is_nova
@@ -552,16 +551,16 @@ def _provider_schema(
     if is_openai_live:
         fields |= {
             vol.Required(
-                CONF_LIVE_BACKEND_MODEL,
-                default=current.get(CONF_LIVE_BACKEND_MODEL, OPENAI_LIVE_BACKEND_MODEL),
+                CONF_BACKEND_MODEL,
+                default=current.get(CONF_BACKEND_MODEL, OPENAI_LIVE_BACKEND_MODEL),
             ): str,
             vol.Optional(
-                CONF_LIVE_BACKEND_INSTRUCTIONS,
-                default=current.get(CONF_LIVE_BACKEND_INSTRUCTIONS, ""),
+                CONF_BACKEND_INSTRUCTIONS,
+                default=current.get(CONF_BACKEND_INSTRUCTIONS, ""),
             ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
             vol.Optional(
-                CONF_LIVE_REASONING_EFFORT,
-                default=current.get(CONF_LIVE_REASONING_EFFORT, ""),
+                CONF_THINKING_LEVEL,
+                default=current.get(CONF_THINKING_LEVEL, ""),
             ): selector.SelectSelector(selector.SelectSelectorConfig(options=[
                 selector.SelectOptionDict(value="", label="Use backend model default"),
                 *(
@@ -570,16 +569,16 @@ def _provider_schema(
                 ),
             ])),
             vol.Optional(
-                CONF_LIVE_SPEECH_EAGERNESS,
-                default=current.get(CONF_LIVE_SPEECH_EAGERNESS, "medium"),
+                CONF_SPEECH_EAGERNESS,
+                default=current.get(CONF_SPEECH_EAGERNESS, "medium"),
             ): _model_selector(["low", "medium", "high"]),
             vol.Optional(
-                CONF_LIVE_WEB_SEARCH, default=current.get(CONF_LIVE_WEB_SEARCH, False)
+                CONF_WEB_SEARCH, default=current.get(CONF_WEB_SEARCH, False)
             ): selector.BooleanSelector(),
         }
         for key, default, maximum in (
-            (CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT, 30),
-            (CONF_LIVE_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY, 3600),
+            (CONF_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT, 30),
+            (CONF_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY, 3600),
         ):
             fields[vol.Optional(key, default=current.get(key, default))] = (
                 selector.NumberSelector(selector.NumberSelectorConfig(
@@ -635,7 +634,10 @@ def _strip_unsupported_settings(user_input: dict[str, Any]) -> dict[str, Any]:
     """Drop settings the selected model or Core does not support."""
     if not supports_affective_dialog(user_input.get(CONF_MODEL)):
         user_input.pop(CONF_AFFECTIVE_DIALOG, None)
-    if not supports_thinking_level(user_input.get(CONF_MODEL)):
+    if (
+        _provider(user_input) != PROVIDER_OPENAI_LIVE
+        and not supports_thinking_level(user_input.get(CONF_MODEL))
+    ):
         user_input.pop(CONF_THINKING_LEVEL, None)
     if not supports_tts_interruption():
         user_input.pop(CONF_SUPPORT_BARGE_IN, None)
@@ -824,6 +826,7 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
     """Configure a realtime voice provider."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     async def async_step_user(self, user_input=None):
         """Select the live model provider."""
@@ -865,8 +868,8 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             if form := await self._async_gemini_form("provider", user_input, {}):
                 return form
         if user_input is not None:
-            user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = selected_provider
+            user_input = _strip_unsupported_settings(user_input)
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
             title = {
                 PROVIDER_OPENAI: "GPT Realtime",
@@ -913,8 +916,8 @@ class GeminiLiveConfigFlow(_GeminiSpeechFlow, config_entries.ConfigFlow, domain=
             if form := await self._async_gemini_form("reconfigure", user_input, config):
                 return form
         if user_input is not None:
-            user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
+            user_input = _strip_unsupported_settings(user_input)
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
             return self.async_update_reload_and_abort(
                 entry,
@@ -1036,8 +1039,8 @@ class GeminiLiveOptionsFlowHandler(_GeminiSpeechFlow, config_entries.OptionsFlow
             if form := await self._async_gemini_form("model", user_input, config):
                 return form
         if user_input is not None:
-            user_input = _strip_unsupported_settings(user_input)
             user_input[CONF_PROVIDER] = provider
+            user_input = _strip_unsupported_settings(user_input)
             user_input.setdefault(CONF_SYSTEM_INSTRUCTION, "")
             return self.async_create_entry(
                 title="", data={**user_input, **_usage_options(self.config_entry)}

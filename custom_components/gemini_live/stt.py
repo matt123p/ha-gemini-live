@@ -46,7 +46,7 @@ from .const import (
     CONF_ENABLE_SOUND_RESPONSES,
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_FOLLOW_UP_SENSITIVITY,
-    CONF_LIVE_FOLLOW_UP_TIMEOUT,
+    CONF_FOLLOW_UP_TIMEOUT,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -56,7 +56,7 @@ from .const import (
     CONF_THINKING_LEVEL,
     CONF_TRANSCRIBE_GEMINI,
     CONF_TRANSCRIBE_GPT,
-    CONF_TRANSCRIBE_OPENAI_LIVE,
+    CONF_TRANSCRIBE,
     CONF_TRANSCRIBE_NOVA,
     CONF_VOICE,
     CONF_SPEECH_LANGUAGE,
@@ -253,7 +253,7 @@ def follow_up_only_after_question(config: Mapping[str, Any]) -> bool:
 
 def openai_live_follow_up_enabled(config: Mapping[str, Any]) -> bool:
     """A zero GPT Live onset window disables automatic follow-ups entirely."""
-    return bool(config.get(CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT))
+    return bool(config.get(CONF_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT))
 
 
 _END_CONVERSATION_TOOL = LiveTool(
@@ -986,7 +986,7 @@ class LiveModelSTT(SpeechToTextEntity):
             onset = b""
             try:
                 timeout = (
-                    config.get(CONF_LIVE_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT)
+                    config.get(CONF_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT)
                     if profile is not None else response_inactivity_timeout
                 )
                 async with asyncio.timeout(timeout):
@@ -1973,7 +1973,7 @@ class GPTLiveSTT(LiveModelSTT):
 
     integration_name = "GPT Live"
     uses_openai_live = True
-    transcribe_config_key = CONF_TRANSCRIBE_OPENAI_LIVE
+    transcribe_config_key = CONF_TRANSCRIBE
     default_transcribe = False
     default_system_instruction = OPENAI_LIVE_SYSTEM_INSTRUCTION
 

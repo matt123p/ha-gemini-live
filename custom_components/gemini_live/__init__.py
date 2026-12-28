@@ -10,9 +10,17 @@ from homeassistant.helpers.storage import Store
 from . import conversation, stt, tts  # noqa: F401
 from .const import (
     CONF_API_KEY,
+    CONF_BACKEND_INSTRUCTIONS,
+    CONF_BACKEND_MODEL,
+    CONF_CONTEXT_EXPIRY,
     CONF_DETAILED_LOGGING,
     CONF_ELEVENLABS_AGENT_ID,
+    CONF_FOLLOW_UP_TIMEOUT,
     CONF_PROVIDER,
+    CONF_SPEECH_EAGERNESS,
+    CONF_THINKING_LEVEL,
+    CONF_TRANSCRIBE,
+    CONF_WEB_SEARCH,
     DOMAIN,
     ELEVENLABS_CACHE_KEY,
     ELEVENLABS_CACHE_SAVE_KEY,
@@ -37,12 +45,37 @@ from .utils import set_detailed_logging
 
 _LOGGER = logging.getLogger(__name__)
 _ELEVENLABS_STORE_VERSION = 1
+_GPT_LIVE_LEGACY_SETTINGS = {
+    "transcribe_openai_live": CONF_TRANSCRIBE,
+    "live_backend_model": CONF_BACKEND_MODEL,
+    "live_backend_instructions": CONF_BACKEND_INSTRUCTIONS,
+    "live_reasoning_effort": CONF_THINKING_LEVEL,
+    "live_speech_eagerness": CONF_SPEECH_EAGERNESS,
+    "live_web_search": CONF_WEB_SEARCH,
+    "live_follow_up_timeout": CONF_FOLLOW_UP_TIMEOUT,
+    "live_context_expiry": CONF_CONTEXT_EXPIRY,
+}
 PLATFORMS = ["stt", "tts", "conversation", "sensor"]
 
 
 def _elevenlabs_store(hass: HomeAssistant, entry_id: str) -> Store[dict]:
     """Return the store recording the ElevenLabs tools created for an entry."""
     return Store(hass, _ELEVENLABS_STORE_VERSION, f"{DOMAIN}.elevenlabs.{entry_id}")
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Keep settings saved by early GPT Live installs under the shared keys."""
+    if entry.version != 1:
+        return False
+    if entry.minor_version < 2:
+        data, options = dict(entry.data), dict(entry.options)
+        if options.get(CONF_PROVIDER, data.get(CONF_PROVIDER)) == PROVIDER_OPENAI_LIVE:
+            for settings in (data, options):
+                for old, new in _GPT_LIVE_LEGACY_SETTINGS.items():
+                    if old in settings:
+                        settings.setdefault(new, settings.pop(old))
+        hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=2)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
