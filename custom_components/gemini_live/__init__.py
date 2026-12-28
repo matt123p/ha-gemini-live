@@ -93,6 +93,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         GEMINI_TURN_STORE_KEY: TurnStore(),
     }
     if use_openai_live:
+        # GPT Live has no reusable socket. Its adapter keeps local history across
+        # STT and typed turns and finalizes outstanding usage when the entry unloads.
         entry_data[OPENAI_LIVE_CLIENT_KEY] = OpenAILiveClient(
             async_get_clientsession(hass), config, meter
         )

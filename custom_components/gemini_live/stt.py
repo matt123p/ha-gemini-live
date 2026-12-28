@@ -1,7 +1,7 @@
 """Shared speech-to-text platform for realtime model providers."""
 
 import asyncio
-from collections.abc import AsyncIterable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
 import datetime
 import logging
 import struct
@@ -975,12 +975,25 @@ class LiveModelSTT(SpeechToTextEntity):
             )
             return SpeechResult(fallback_user_text, SpeechResultState.SUCCESS)
 
+        async def pcm_chunks(chunks: AsyncIterable[bytes]) -> AsyncIterator[bytes]:
+            """Strip the pipeline's WAV header before inspecting or sending PCM."""
+            first_chunk = True
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                if first_chunk:
+                    first_chunk = False
+                    if chunk.startswith(b"RIFF") and (offset := chunk.find(b"data")) != -1:
+                        chunk = chunk[offset + 8:]
+                if chunk:
+                    yield chunk
+
+        stream = pcm_chunks(stream)
         if self.uses_openai_live:
             # Keep HA's external VAD and buffer the onset locally so dead air
             # after waking or after a reply never opens a billed session.
             onset_gate = gate or SpeechGate(0.1)
             incoming = aiter(stream)
-            first_chunk = True
             onset = b""
             try:
                 timeout = (
@@ -989,12 +1002,6 @@ class LiveModelSTT(SpeechToTextEntity):
                 )
                 async with asyncio.timeout(timeout):
                     async for chunk in incoming:
-                        if not chunk:
-                            continue
-                        if first_chunk:
-                            first_chunk = False
-                            if chunk.startswith(b"RIFF") and (offset := chunk.find(b"data")) != -1:
-                                chunk = chunk[offset + 8:]
                         if onset := onset_gate.feed(chunk):
                             break
             except TimeoutError:
@@ -1031,8 +1038,6 @@ class LiveModelSTT(SpeechToTextEntity):
             async def send_audio() -> None:
                 nonlocal audio_sent, last_response_activity
                 try:
-                    # The onset gate above already unwrapped this provider's WAV.
-                    first_chunk = not self.uses_openai_live
                     audio_buffer = bytearray()
                     diagnostics_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
                     pcm_for_diag: list[bytes] = []
@@ -1041,15 +1046,6 @@ class LiveModelSTT(SpeechToTextEntity):
                     _LOGGER.warning("[turn=%s] send_audio task spawned", turn_id)
 
                     async for chunk in stream:
-                        if not chunk:
-                            continue
-                        if first_chunk:
-                            first_chunk = False
-                            if chunk[:4] == b"RIFF":
-                                data_offset = chunk.find(b"data")
-                                if data_offset != -1:
-                                    chunk = chunk[data_offset + 8 :]
-
                         if calibration is not None and not first_audio.is_set():
                             calibration.add(chunk)
                         if gate is not None and not gate.open:
@@ -1433,7 +1429,7 @@ class LiveModelSTT(SpeechToTextEntity):
                     _LOGGER.warning("[turn=%s] receive_responses cancelled", turn_id)
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    if self.uses_openai_live and isinstance(exc, OpenAILiveError):
+                    if isinstance(exc, OpenAILiveError):
                         session_manager.complete_conversation(conversation_id)
                     if _is_connection_closed_ok(exc):
                         connection_closed = True
@@ -1534,6 +1530,8 @@ class LiveModelSTT(SpeechToTextEntity):
                             _LOGGER.debug("[turn=%s] silent follow-up expired", turn_id)
                             return silent_success()
                         remaining = min(remaining, onset_remaining)
+                    # The Live adapter applies its own deadlines for speech,
+                    # delegation and final billing, so don't race them here.
                     if not self.uses_openai_live and remaining <= 0:
                         _LOGGER.warning(
                             "[turn=%s] cancelling receive task after %.1fs without response activity",
@@ -1710,8 +1708,8 @@ class LiveModelSTT(SpeechToTextEntity):
                 SpeechResultState.SUCCESS,
             )
         if self.uses_openai_live:
-            # A transcript without a native reply must not fall through to
-            # typed chat, which could retry an action already performed.
+            # Delegation may have performed an action before audible output.
+            # Passing the transcript to typed chat could execute it again.
             return silent_success()
         if not final_text:
             return silent_success()
