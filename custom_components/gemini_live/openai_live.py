@@ -37,6 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 _WEBSOCKET_URL = "wss://api.openai.com/v1/live/sessions"
 _START_TIMEOUT = 10
 _FINAL_USAGE_TIMEOUT = 2
+_WS_CLOSE_TIMEOUT = 0.5
 _FINAL_MEDIA_BUDGET = 1024 * 1024  # Encoded media bytes plus per-event overhead.
 _MEDIA_EVENTS = {
     "session.output_audio.delta", "session.input_transcript.delta", "session.output_transcript.delta"
@@ -92,6 +93,7 @@ class OpenAILiveClient:
         self.settings = settings
         self.meter = meter
         self._unloaded = False
+        self._sessions: dict[OpenAILiveSession, asyncio.Event] = {}
         self._expiry = settings.get(CONF_LIVE_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY)
         self._history: OrderedDict[
             tuple[str, str, str | None], tuple[deque, asyncio.TimerHandle]
@@ -106,23 +108,29 @@ class OpenAILiveClient:
             ws = await self._http_session.ws_connect(
                 _WEBSOCKET_URL,
                 headers={"Authorization": f"Bearer {self.settings[CONF_API_KEY]}"},
-                timeout=ClientWSTimeout(ws_close=0.5),
+                timeout=ClientWSTimeout(ws_close=_WS_CLOSE_TIMEOUT),
                 heartbeat=15,
             )
         session = OpenAILiveSession(ws, self.meter)
+        startup_done = self._sessions[session] = asyncio.Event()
         try:
-            if self._unloaded:
-                raise OpenAILiveError("GPT Live entry was unloaded during startup")
-            history = self._history.get(config.history_key) if config.history_key else None
-            messages = [message for turn in history[0] for message in turn] if history else []
-            async with asyncio.timeout(_START_TIMEOUT):
-                await session.start(config, self.settings, messages)
+            try:
+                if self._unloaded:
+                    raise OpenAILiveError("GPT Live entry was unloaded during startup")
+                history = self._history.get(config.history_key) if config.history_key else None
+                messages = [message for turn in history[0] for message in turn] if history else []
+                async with asyncio.timeout(_START_TIMEOUT):
+                    await session.start(config, self.settings, messages)
+            finally:
+                startup_done.set()
             if self._unloaded:
                 raise OpenAILiveError("GPT Live entry was unloaded during startup")
             yield session
         finally:
+            close_task = session._begin_close()
+            close_task.add_done_callback(lambda _: self._sessions.pop(session, None))
             try:
-                await session.close()
+                await asyncio.shield(close_task)
             finally:
                 if session.completed and config.history_key and not self._unloaded:
                     self._remember(config.history_key, session)
@@ -158,6 +166,15 @@ class OpenAILiveClient:
         self._unloaded = True
         for key in tuple(self._history):
             self._forget(key)
+
+    async def async_close_sessions(self) -> None:
+        """Settle usage for every opened socket, even before its start acknowledgement."""
+        # A start already sent can still be acknowledged within its startup timeout.
+        await asyncio.gather(*(startup.wait() for startup in self._sessions.values()))
+        await asyncio.gather(
+            *(asyncio.shield(session._begin_close()) for session in self._sessions),
+            return_exceptions=True,
+        )
 
 
 class OpenAILiveSession:
@@ -395,7 +412,6 @@ class OpenAILiveSession:
                     self._result_due += paused_for
             elif event_type == "session.delegation.created":
                 self._delegation_created(event["delegation"])
-                self._begin_delegation()
             elif event_type == "response.event":
                 if calls := self._response_event(event):
                     yield LiveEvent(tool_calls=calls)
@@ -449,7 +465,7 @@ class OpenAILiveSession:
                 return LiveEvent(output_transcript=event["delta"])
         return None
 
-    def _delegation_created(self, delegation: dict[str, Any]) -> None:
+    def _delegation_created(self, delegation: dict[str, Any], *, closing: bool = False) -> None:
         delegation_id = delegation["id"]
         if response_id := delegation.get("response_id"):
             if response_id in self._finished_responses:
@@ -458,6 +474,8 @@ class OpenAILiveSession:
         else:
             self._unidentified_delegations.add(delegation_id)
         self._accounted_delegations.discard(delegation_id)
+        if not closing:
+            self._begin_delegation()
 
     def _take_response_calls(self, response_id: str, delegation_id: str | None) -> list[LiveToolCall]:
         """Resolve anonymous items only when this is their sole possible response."""
@@ -480,7 +498,7 @@ class OpenAILiveSession:
                 self._ambiguous_backend = True
             else:
                 calls.update(unassigned)
-        return list(calls.values())
+        return [call for call_id, call in calls.items() if call_id not in self._seen_calls]
 
     def _response_event(self, envelope: dict[str, Any], *, closing: bool = False) -> list[LiveToolCall]:
         event = envelope["event"]
@@ -579,13 +597,16 @@ class OpenAILiveSession:
             self._confirmed_usage = event["type"] == "session.closed"
         self._finalized = event["type"] == "session.closed"
 
-    def _begin_close(self, reason: str | None = None, *, collect_media: bool = False) -> None:
+    def _begin_close(
+        self, reason: str | None = None, *, collect_media: bool = False
+    ) -> asyncio.Task[list[LiveEvent]]:
         if self._close_task is None:
             self._close_reason = reason
             if self._deadline is not None:
                 self._deadline.cancel()
             self._close_task = asyncio.create_task(self._finish(collect_media))
             self._schedule_reply_gap()
+        return self._close_task
 
     async def _finish(self, collect_media: bool) -> list[LiveEvent]:
         """Drain the socket without waiting for playback to take the final media."""
@@ -607,7 +628,7 @@ class OpenAILiveSession:
                         if event["type"] in ("session.usage.updated", "session.closed"):
                             self._track_voice(event)
                         elif event["type"] == "session.delegation.created":
-                            self._delegation_created(event["delegation"])
+                            self._delegation_created(event["delegation"], closing=True)
                         elif event["type"] == "response.event":
                             self._response_event(event, closing=True)
                         elif collect_media and event["type"] in _MEDIA_EVENTS:
@@ -624,7 +645,10 @@ class OpenAILiveSession:
             return tail
         finally:
             try:
-                await self._ws.close()
+                async with asyncio.timeout(_WS_CLOSE_TIMEOUT):
+                    await self._ws.close()
+            except TimeoutError:
+                _LOGGER.debug("GPT Live WebSocket close timed out")
             finally:
                 if self._start_attempted:
                     if self._started and self._input_pcm_bytes and self._last_speech is None:
@@ -642,12 +666,6 @@ class OpenAILiveSession:
                         self._voice_seconds, self._confirmed_usage,
                         len(self._seen_calls), len(self._web_search_calls),
                     )
-
-    async def close(self) -> None:
-        """Finalize interrupted turns too, without retaining media nobody played."""
-        self._begin_close()
-        assert self._close_task is not None
-        await asyncio.shield(self._close_task)
 
     def _ensure_open(self) -> None:
         if not self.is_open:

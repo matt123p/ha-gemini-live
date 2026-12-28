@@ -98,6 +98,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if live_client := entry_data.get(OPENAI_LIVE_CLIENT_KEY):
             live_client.unload()
         await entry_data[GEMINI_SESSION_MANAGER_KEY].async_close_all()
+        if live_client:
+            await live_client.async_close_sessions()
         entry_data[GEMINI_TURN_STORE_KEY].clear()
         meter = entry_data[GEMINI_SESSION_MANAGER_KEY].meter
         await meter.store.async_save(meter.data)

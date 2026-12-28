@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
@@ -20,8 +21,9 @@ from homeassistant.components import tts as ha_tts
 from homeassistant.core import Context
 import pytest
 
+from gemini_live import async_unload_entry
 from gemini_live.config_flow import _provider_schema
-from gemini_live.const import PROVIDER_OPENAI, PROVIDER_OPENAI_LIVE
+from gemini_live.const import DOMAIN, OPENAI_LIVE_CLIENT_KEY, PROVIDER_OPENAI, PROVIDER_OPENAI_LIVE
 from gemini_live.conversation import GPTLiveConversationAgent
 from gemini_live.live import LiveConfig, LiveTool, LiveToolResponse
 from gemini_live.meter import BudgetExceeded, USAGE_OPTIONS, UsageMeter
@@ -318,16 +320,113 @@ async def test_sent_start_with_lost_ack_still_consumes_budget(monkeypatch):
     assert not retry.sent
 
 
-async def test_missing_completed_response_usage_blocks_token_budget():
+@pytest.mark.parametrize("startup", ["active", "delayed_ack", "lost_ack"])
+async def test_unload_saves_usage_for_starting_and_active_sessions(monkeypatch, startup):
+    monkeypatch.setattr("gemini_live.openai_live._START_TIMEOUT", 0.1)
+    ws = LiveSocket(acknowledge_start=startup == "active", final_seconds=8)
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
+    hass.config_entries = SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True))
+    hass.data[DOMAIN][entity.entry.entry_id][OPENAI_LIVE_CLIENT_KEY] = client
+    manager_closed = asyncio.Event()
+    close_all = manager.async_close_all
+
+    async def close_manager():
+        await close_all()
+        manager_closed.set()
+
+    monkeypatch.setattr(manager, "async_close_all", close_manager)
+    saved = []
+
+    async def save(data):
+        saved.append(deepcopy(data))
+
+    client.meter.store.async_save = save
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(ws.started.wait(), 1)
+        async with asyncio.TaskGroup() as tasks:
+            unload = tasks.create_task(asyncio.wait_for(async_unload_entry(hass, entity.entry), 1))
+            if startup == "delayed_ack":
+                await asyncio.wait_for(manager_closed.wait(), 1)
+                assert not saved
+                ws.push("session.started", session={"id": "live-1"})
+        assert unload.result()
+        assert ws.closed
+        assert saved[0]["day"]["requests"] == 1
+        assert saved[0]["day"]["unconfirmed_sessions"] == int(startup == "lost_ack")
+        if startup != "lost_ack":
+            assert saved[0]["day"]["voice_seconds"] == 8
+        with pytest.raises(OpenAILiveError, match="unloaded"):
+            async with client.connect(_config()):
+                pytest.fail("Unload must stop admission")
+    finally:
+        await result
+        await close_all()
+        turns.clear()
+
+
+@pytest.mark.parametrize("usage", [None, {"input_tokens": 2, "input_tokens_details": [1]}])
+async def test_missing_completed_response_usage_blocks_token_budget(usage):
     ws = LiveSocket()
     client, _ = _client(ws, budget={"limit_day_tokens": 10})
     async with client.connect(_config()):
-        ws.backend("response.completed", response={"id": "missing", "usage": None})
-        ws.backend("response.completed", response={"id": "missing", "usage": None})
+        ws.backend("response.completed", response={"id": "missing", "usage": usage})
+        ws.backend("response.completed", response={"id": "missing", "usage": usage})
     assert client.meter.snapshot()["day_delegated_responses"] == 1
+    assert client.meter.snapshot()["unconfirmed_sessions"] == 0
     assert client.meter.data["day"]["missing_tokens"] is True
     with pytest.raises(BudgetExceeded):
         client.meter.check()
+
+
+async def test_valid_backend_total_survives_malformed_details():
+    ws = LiveSocket(final_seconds=8)
+    client, _ = _client(ws, budget={"limit_day_tokens": 10})
+    async with client.connect(_config()):
+        ws.backend("response.completed", response={
+            "id": "usage", "usage": {"total_tokens": 10, "output_tokens_details": [1]},
+        })
+    usage = client.meter.snapshot()
+    assert usage["day_delegated_tokens"] == 10
+    assert usage["voice_seconds"] == 8
+    assert usage["unconfirmed_sessions"] == 0
+    with pytest.raises(BudgetExceeded):
+        client.meter.check()
+
+
+async def test_overlapping_backend_responses_hand_off_a_call_only_once():
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    async with client.connect(_config()) as live, contextlib.aclosing(live.receive()) as events:
+        for key in ("first", "second"):
+            ws.backend("response.created", delegation_id=key, response={"id": key})
+            ws.backend("response.output_item.done", delegation_id=key, response_id=key, item={
+                "type": "function_call", "name": "HassTurnOn", "id": key,
+                "call_id": "same-call", "arguments": "{}",
+            })
+        for key in ("first", "second"):
+            ws.backend("response.completed", delegation_id=key, response={"id": key})
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        first = await asyncio.wait_for(anext(events), 1)
+        assert [call.call_id for call in first.tool_calls] == ["same-call"]
+        second = await asyncio.wait_for(anext(events), 1)
+        assert second.audio == PCM and not second.tool_calls
+
+
+async def test_late_delegation_created_does_not_restart_completed_work(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    async with client.connect(_config()) as live, contextlib.aclosing(live.receive()) as events:
+        await live.end_audio()
+        ws.backend("response.completed", response={"id": "finished", "usage": {"total_tokens": 2}})
+        ws.push("session.delegation.created", delegation={
+            "id": "delegate-1", "target": "responses", "response_id": "finished",
+        })
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        assert (await asyncio.wait_for(anext(events), 1)).audio == PCM
+        assert (await asyncio.wait_for(anext(events), 0.2)).turn_complete
 
 
 async def test_start_rejection_closes_transport_without_sending_input():
@@ -590,6 +689,36 @@ def _start_voice(entity):
     mic.put(PCM)
     mic.close()
     return asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
+
+
+async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    first, second = LiveSocket(), LiveSocket()
+    client, _ = _client(first, second)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
+    result = _start_voice(entity)
+    try:
+        await asyncio.wait_for(first.started.wait(), 1)
+        first.push("session.input_transcript.delta", delta="First")
+        first.push("session.output_audio.delta", delta=AUDIO)
+        speech = await asyncio.wait_for(result, 1)
+        turn = turns.take_voice_turn("chat", speech.text)
+        assert turn and turn.audio
+        async with contextlib.aclosing(turn.audio.async_chunks()) as old_playback:
+            assert await asyncio.wait_for(anext(old_playback), 1)
+            await asyncio.wait_for(asyncio.gather(*hass.background_tasks), 1)
+            result = _start_voice(entity)
+            await asyncio.wait_for(second.started.wait(), 1)
+
+        await asyncio.sleep(0)  # Let any scheduled cancellation reach the provider.
+        second.push("session.input_transcript.delta", delta="Second")
+        second.push("session.output_audio.delta", delta=AUDIO)
+        assert (await asyncio.wait_for(result, 1)).text == "Second"
+    finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        client.unload()
+        turns.clear()
 
 
 async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypatch):

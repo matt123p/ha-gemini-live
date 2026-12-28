@@ -929,8 +929,11 @@ class LiveModelSTT(SpeechToTextEntity):
             else OPTIMAL_STREAM_CHUNK_SIZE
         )
         await_turn_completion = only_after_question or self.uses_openai_live
+        producer = asyncio.current_task()
         response_audio_stream = AudioStream(
-            lambda: session_manager.cancel_conversation(self.hass, conversation_id),
+            producer.cancel
+            if self.uses_openai_live and producer is not None
+            else lambda: session_manager.cancel_conversation(self.hass, conversation_id),
             pause_before_consumer=not (transcribe_output or await_turn_completion),
         )
         response_text_stream = TextStream() if transcribe_output else None
