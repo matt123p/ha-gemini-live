@@ -171,9 +171,9 @@ If a satellite is silent, check the Assist run trace and Home Assistant logs.
 (`provider_pcm_bytes=0`) or only PCM below the speech threshold. Backend tokens
 can be reported in either case. If the run reaches `tts-end`, check for
 `audio/wav` (or `audio/x-wav`) and look for a playback or HTTP fetch error.
-GPT Live delivers 16 kHz, 16-bit mono PCM for standard ESPHome speakers.
-Home Assistant converts it to the device's requested format, such as 48 kHz
-WAV for Hassmic's HTTP playback. Use the same GPT Live integration entry
+GPT Live defaults to 16 kHz, 16-bit mono PCM for standard ESPHome speakers.
+Playback uses the satellite's requested rate, such as 48 kHz WAV for Hassmic's
+HTTP playback. Use the same GPT Live integration entry
 for STT, conversation and TTS. Omit the audio URL/token and transcripts
 when sharing diagnostics.
 

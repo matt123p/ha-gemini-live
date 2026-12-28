@@ -160,19 +160,20 @@ class GeminiLiveTTS(TextToSpeechEntity):
         """Retrieve the cached audio response from hass.data."""
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         audio = entry_data[self.turn_store_key].take_audio(message)
+        preferred_rate = _preferred_rate(options or {}) or _preferred_rate(self.default_options)
         _LOGGER.warning(
             "TTS: async_get_tts_audio called | message=%r | matched_audio=%s",
             message[:80] if message else "(none)",
             len(audio) if isinstance(audio, bytes) else type(audio).__name__,
         )
         if isinstance(audio, bytes):
-            return "wav", _playback_wav(audio, _preferred_rate(options or {}))
+            return "wav", _playback_wav(audio, preferred_rate)
 
         _LOGGER.debug(
             "TTS: No cached audio found; returning silence so the pipeline can finish."
         )
 
-        return "wav", _playback_wav(self._get_dummy_wav(), _preferred_rate(options or {}))
+        return "wav", _playback_wav(self._get_dummy_wav(), preferred_rate)
 
     async def async_stream_tts_audio(
         self,

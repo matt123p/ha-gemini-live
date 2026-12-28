@@ -770,14 +770,14 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
         assert ws.close_sent.is_set()
         speech = await asyncio.wait_for(result, 1)
         turn = turns.take_voice_turn("chat", speech.text)
-        assert b"".join([chunk async for chunk in turn.audio.async_chunks()]) == resample_24k_to_16k(PCM + QUIET_PCM + PCM)
+        assert b"".join([chunk async for chunk in turn.audio.async_chunks()]) == PCM + QUIET_PCM + PCM
     finally:
         await manager.async_close_all()
         client.unload()
         turns.clear()
 
 
-@pytest.mark.parametrize("rate", [16000, 48000], ids=["esphome-speaker", "hassmic-http"])
+@pytest.mark.parametrize("rate", [16000, 24000, 48000], ids=["esphome-speaker", "native", "hassmic-http"])
 async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(monkeypatch, rate):
     # Load Core's dependency-free parser without bootstrapping ESPHome.
     parser_path = Path(ha_tts.__file__).parents[1] / "esphome" / "wav_parser.py"
@@ -802,16 +802,20 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
     core_tts.token_to_stream_cleanup = core_tts.memcache_cleanup = SimpleNamespace(schedule=Mock())
     hass.data[ha_tts.DATA_TTS_MANAGER] = core_tts
     events = []
+    playback_options = {
+        ha_tts.ATTR_PREFERRED_FORMAT: "wav",
+        ha_tts.ATTR_PREFERRED_SAMPLE_RATE: rate,
+    }
+    if rate == 48000:
+        playback_options.update({
+            ha_tts.ATTR_PREFERRED_SAMPLE_CHANNELS: 1,
+            ha_tts.ATTR_PREFERRED_SAMPLE_BYTES: 2,
+        })
     processor = _DefaultPipelineProcessor(SimpleNamespace(
         hass=hass,
         pipeline=SimpleNamespace(tts_engine="tts.gpt_live", tts_language="en", tts_voice=None),
         audio_settings=SimpleNamespace(needs_processor=False),
-        tts_audio_output="wav" if rate == 16000 else {
-            ha_tts.ATTR_PREFERRED_FORMAT: "wav",
-            ha_tts.ATTR_PREFERRED_SAMPLE_RATE: rate,
-            ha_tts.ATTR_PREFERRED_SAMPLE_CHANNELS: 1,
-            ha_tts.ATTR_PREFERRED_SAMPLE_BYTES: 2,
-        },
+        tts_audio_output="wav" if rate == 16000 else playback_options,
         process_event=events.append,
     ))
     await processor.prepare_text_to_speech()
@@ -830,7 +834,7 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
             ws.push("session.input_transcript.delta", delta="Hello")
         ws.push("session.output_audio.delta", delta=AUDIO)
         speech = await asyncio.wait_for(result, 1)
-        if rate == 48000:
+        if rate != 16000:
             assert speech.text.startswith("-- gemini live --")
         answer = await agent._async_handle_message(
             SimpleNamespace(text=speech.text, language="en", conversation_id="chat"),
@@ -872,7 +876,10 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
                     expected_width=2, expected_sample_rate=rate,
                 ):
                     pcm.extend(chunk)
-            assert any(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+            if rate == 24000:
+                assert pcm == PCM
+            else:
+                assert any(struct.unpack(f"<{len(pcm) // 2}h", pcm))
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
@@ -944,7 +951,7 @@ async def test_stt_waits_for_delegated_speech_after_microphone_ends(monkeypatch)
         assert turn and turn.audio
         async with asyncio.timeout(1):
             audio = b"".join([chunk async for chunk in turn.audio.async_chunks()])
-        assert audio == resample_24k_to_16k(PCM)
+        assert audio == PCM
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
@@ -988,7 +995,7 @@ async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history
         speech = await asyncio.wait_for(result, 1)
         turn = turns.take_voice_turn("chat", speech.text)
         async with contextlib.aclosing(turn.audio.async_chunks()) as chunks:
-            assert await anext(chunks) == resample_24k_to_16k(PCM)[:-2]
+            assert await anext(chunks) == PCM
             ws.push("session.output_audio.delta", delta=base64.b64encode(AUDIO_BUFFER_FILL_PCM).decode())
             ws.push("session.output_audio.delta", delta=blocked_audio)
             await asyncio.wait_for(third_chunk_read.wait(), 1)
@@ -999,8 +1006,7 @@ async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history
             ws.backend("response.completed", response={"id": "action", "usage": {"total_tokens": 1}})
             await asyncio.sleep(0.09)  # Backpressure exceeds the scaled spoken-reply gap.
             assert not ws.close_sent.is_set()
-            expected = resample_24k_to_16k(PCM + AUDIO_BUFFER_FILL_PCM + blocked_pcm + PCM)
-            assert b"".join([chunk async for chunk in chunks]) == expected[len(resample_24k_to_16k(PCM)) - 2:]
+            assert b"".join([chunk async for chunk in chunks]) == AUDIO_BUFFER_FILL_PCM + blocked_pcm + PCM
         await asyncio.gather(*hass.background_tasks)
         assert call.await_count == 1
         assert ws.close_sent.is_set()
@@ -1041,9 +1047,7 @@ async def test_stt_delegation_has_its_own_deadline_and_quiet_does_not_finish_it(
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
         turn = turns.take_voice_turn("chat", speech.text)
         audio = b"".join([chunk async for chunk in turn.audio.async_chunks()])
-        expected = resample_24k_to_16k(PCM + QUIET_PCM + PCM if finish_backend else PCM)
-        # An incomplete turn does not flush a trailing partial sample group.
-        assert audio == (expected if finish_backend else expected[:-2])
+        assert audio == (PCM + QUIET_PCM + PCM if finish_backend else PCM)
         assert manager.should_continue_conversation("chat") is finish_backend
         assert bool(client._history) is finish_backend
     finally:
@@ -1343,7 +1347,7 @@ async def test_real_typed_caller_uses_live_speech_or_exact_backend_and_waits_for
         if mode == "spoken":
             assert log.content == ["Audio reply."]
             key = await anext(route[0])
-            assert turns.take_audio(key) == pcm_to_wav(resample_24k_to_16k(PCM), 16000)
+            assert turns.take_audio(key) == pcm_to_wav(PCM, 24000)
             await route[0].aclose()
         elif mode == "text":
             assert log.content == ["Order A0042 is ready."]
