@@ -24,8 +24,12 @@ from .const import (
     CONF_THINKING_LEVEL,
     CONF_WEB_SEARCH,
     DEFAULT_RESPONSE_TIMEOUT,
+    OPENAI_LIVE_BACKEND_INSTRUCTION,
     OPENAI_LIVE_BACKEND_MODEL,
     OPENAI_LIVE_CONTEXT_EXPIRY,
+    OPENAI_LIVE_DELEGATION_INSTRUCTION,
+    OPENAI_LIVE_FOLLOW_UP_INSTRUCTION,
+    OPENAI_LIVE_SEARCH_INSTRUCTION,
 )
 from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
 from .meter import UsageMeter
@@ -53,12 +57,6 @@ _SILENCE = base64.b64encode(bytes(4800)).decode("ascii")  # 100 ms of 24 kHz PCM
 _HISTORY_SCOPES = 32
 _HISTORY_TURNS = 8
 _HISTORY_MESSAGE_BYTES = 480
-_BACKEND_INSTRUCTIONS = (
-    "You support a Home Assistant voice conversation. Use the available Home "
-    "Assistant tools for device status and actions. Ask for clarification when "
-    "needed and report success only after a tool confirms it. Return concise "
-    "facts or the next question for the voice assistant to communicate."
-)
 _TERMINAL_RESPONSES = {
     "response.completed", "response.failed", "response.incomplete", "response.cancelled"
 }
@@ -247,26 +245,15 @@ class OpenAILiveSession:
         ]
         if web_search:
             tools.append({"type": "web_search"})
-        instructions = (
-            f"{config.system_instruction}\n\n"
-            "Speak in the user's language. Ask a question only when you need more "
-            "information. "
-            "Delegate Home Assistant actions, state lookups, and requests to end or "
-            "continue listening to the backend. Let the backend use its tools; wait for "
-            "its result before reporting an outcome. Keep quiet until there is a request "
-            "and avoid spoken progress acknowledgments or filler."
-        )
+        instructions = f"{config.system_instruction}\n\n{OPENAI_LIVE_DELEGATION_INSTRUCTION}"
         if any(tool.name == "keep_listening" for tool in config.tools):
-            instructions += (
-                " When you need the caller to answer a question, delegate opening "
-                "the follow-up listening turn before asking the question."
-            )
+            instructions += OPENAI_LIVE_FOLLOW_UP_INSTRUCTION
         if web_search:
-            instructions += " Delegate requests that need up-to-date web information."
+            instructions += OPENAI_LIVE_SEARCH_INSTRUCTION
         responses = {
             "model": settings.get(CONF_BACKEND_MODEL) or OPENAI_LIVE_BACKEND_MODEL,
             "instructions": "\n\n".join(filter(None, (
-                _BACKEND_INSTRUCTIONS,
+                OPENAI_LIVE_BACKEND_INSTRUCTION,
                 config.backend_context,
                 settings.get(CONF_BACKEND_INSTRUCTIONS),
             ))),

@@ -161,6 +161,24 @@ OPENAI_SYSTEM_INSTRUCTION = (
     "avoid unnecessary background, repetition, and conversational filler. Give "
     "more detail when the user asks for it or when the task genuinely needs it."
 )
+OPENAI_LIVE_DELEGATION_INSTRUCTION = (
+    "Speak in the user's language. Ask a question only when you need more "
+    "information. Delegate Home Assistant actions, state lookups, and requests to end or "
+    "continue listening to the backend. Let the backend use its tools; wait for "
+    "its result before reporting an outcome. Keep quiet until there is a request "
+    "and avoid spoken progress acknowledgments or filler."
+)
+OPENAI_LIVE_FOLLOW_UP_INSTRUCTION = (
+    " When you need the caller to answer a question, delegate opening "
+    "the follow-up listening turn before asking the question."
+)
+OPENAI_LIVE_SEARCH_INSTRUCTION = " Delegate requests that need up-to-date web information."
+OPENAI_LIVE_BACKEND_INSTRUCTION = (
+    "You support a Home Assistant voice conversation. Use the available Home "
+    "Assistant tools for device status and actions. Ask for clarification when "
+    "needed and report success only after a tool confirms it. Return concise "
+    "facts or the next question for the voice assistant to communicate."
+)
 
 ELEVENLABS_SYSTEM_INSTRUCTION = (
     f"{DEFAULT_SYSTEM_INSTRUCTION}\n\n"
