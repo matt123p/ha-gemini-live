@@ -19,7 +19,6 @@ from .const import (
     ELEVENLABS_CACHE_STORE_KEY,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
-    OPENAI_LIVE_CLIENT_KEY,
     PROVIDER_ELEVENLABS,
     PROVIDER_OPENAI_LIVE,
 )
@@ -31,7 +30,7 @@ from .elevenlabs import (
     async_update_agent,
 )
 from .meter import UsageMeter, usage_store
-from .openai_live import OpenAILiveClient
+from .openai_live import OpenAILiveSessionManager
 from .runtime import LiveSessionManager, TurnStore
 from .utils import set_detailed_logging
 
@@ -53,18 +52,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     storage = usage_store(hass, entry.entry_id)
     meter = UsageMeter(hass, entry, storage, await storage.async_load() or {})
-    use_openai_live = config.get(CONF_PROVIDER) == PROVIDER_OPENAI_LIVE
-    hass.data[DOMAIN][entry.entry_id] = entry_data = {
+    session_manager = (
+        OpenAILiveSessionManager(meter, config)
+        if config.get(CONF_PROVIDER) == PROVIDER_OPENAI_LIVE
+        else LiveSessionManager(meter)
+    )
+    hass.data[DOMAIN][entry.entry_id] = {
         **config,
-        GEMINI_SESSION_MANAGER_KEY: LiveSessionManager(meter, close_after_turn=use_openai_live),
+        GEMINI_SESSION_MANAGER_KEY: session_manager,
         GEMINI_TURN_STORE_KEY: TurnStore(),
     }
-    if use_openai_live:
-        # GPT Live has no reusable socket. Its adapter keeps local history across
-        # STT and typed turns and finalizes outstanding usage when the entry unloads.
-        entry_data[OPENAI_LIVE_CLIENT_KEY] = OpenAILiveClient(
-            async_get_clientsession(hass), config, meter
-        )
 
     if config.get(CONF_PROVIDER) == PROVIDER_ELEVENLABS:
         store = _elevenlabs_store(hass, entry.entry_id)
@@ -97,11 +94,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     if unload_ok:
         entry_data = hass.data[DOMAIN][entry.entry_id]
-        if live_client := entry_data.get(OPENAI_LIVE_CLIENT_KEY):
-            live_client.unload()
         await entry_data[GEMINI_SESSION_MANAGER_KEY].async_close_all()
-        if live_client:
-            await live_client.async_close_sessions()
         entry_data[GEMINI_TURN_STORE_KEY].clear()
         meter = entry_data[GEMINI_SESSION_MANAGER_KEY].meter
         await meter.store.async_save(meter.data)

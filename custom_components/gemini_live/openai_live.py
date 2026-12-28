@@ -81,57 +81,17 @@ def _message(role: str, text: str) -> dict[str, Any]:
     }
 
 
-class OpenAILiveClient:
-    """Create on-demand sessions, sharing bounded, in-memory transcript history."""
+class OpenAILiveSessionManager(runtime.LiveSessionManager):
+    """Keep local context and finish accounting for turn-scoped sessions."""
 
-    def __init__(
-        self, http_session: ClientSession, settings: dict[str, Any], meter: UsageMeter
-    ) -> None:
-        self._http_session = http_session
-        self.settings = settings
-        self.meter = meter
+    def __init__(self, meter: UsageMeter, settings: dict[str, Any]) -> None:
+        super().__init__(meter, close_after_turn=True)
         self._unloaded = False
         self._sessions: dict[OpenAILiveSession, asyncio.Event] = {}
         self._expiry = settings.get(CONF_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY)
         self._history: OrderedDict[
             tuple[str, str, str | None], tuple[deque, asyncio.TimerHandle]
         ] = OrderedDict()
-
-    @asynccontextmanager
-    async def connect(self, config: LiveConfig) -> AsyncIterator[OpenAILiveSession]:
-        """Start the Live protocol and gracefully finalize voice usage on exit."""
-        if self._unloaded:
-            raise OpenAILiveError("GPT Live entry was unloaded")
-        async with asyncio.timeout(_START_TIMEOUT):
-            ws = await self._http_session.ws_connect(
-                _WEBSOCKET_URL,
-                headers={"Authorization": f"Bearer {self.settings[CONF_API_KEY]}"},
-                timeout=ClientWSTimeout(ws_close=_WS_CLOSE_TIMEOUT),
-                heartbeat=15,
-            )
-        session = OpenAILiveSession(ws, self.meter)
-        startup_done = self._sessions[session] = asyncio.Event()
-        try:
-            try:
-                if self._unloaded:
-                    raise OpenAILiveError("GPT Live entry was unloaded during startup")
-                history = self._history.get(config.history_key) if config.history_key else None
-                messages = [message for turn in history[0] for message in turn] if history else []
-                async with asyncio.timeout(_START_TIMEOUT):
-                    await session.start(config, self.settings, messages)
-            finally:
-                startup_done.set()
-            if self._unloaded:
-                raise OpenAILiveError("GPT Live entry was unloaded during startup")
-            yield session
-        finally:
-            close_task = session._begin_close()
-            close_task.add_done_callback(lambda _: self._sessions.pop(session, None))
-            try:
-                await asyncio.shield(close_task)
-            finally:
-                if session.completed and config.history_key and not self._unloaded:
-                    self._remember(config.history_key, session)
 
     def _remember(self, key: tuple[str, str, str | None], session: OpenAILiveSession) -> None:
         if not self._expiry:
@@ -159,20 +119,68 @@ class OpenAILiveClient:
         if old := self._history.pop(key, None):
             old[1].cancel()
 
-    def unload(self) -> None:
-        """Stop admitting new sessions and drop transcript text and timers."""
+    async def async_close_all(self) -> None:
+        """Close turns and settle billed usage before the entry saves its meter."""
         self._unloaded = True
         for key in tuple(self._history):
             self._forget(key)
-
-    async def async_close_sessions(self) -> None:
-        """Settle usage for every opened socket, even before its start acknowledgement."""
+        await super().async_close_all()
         # A start already sent can still be acknowledged within its startup timeout.
         await asyncio.gather(*(startup.wait() for startup in self._sessions.values()))
         await asyncio.gather(
             *(asyncio.shield(session._begin_close()) for session in self._sessions),
             return_exceptions=True,
         )
+
+
+class OpenAILiveClient:
+    """Create on-demand sessions using the entry's session manager."""
+
+    def __init__(
+        self, http_session: ClientSession, settings: dict[str, Any],
+        session_manager: OpenAILiveSessionManager,
+    ) -> None:
+        self._http_session = http_session
+        self.settings = settings
+        self.session_manager = session_manager
+        self.meter = session_manager.meter
+
+    @asynccontextmanager
+    async def connect(self, config: LiveConfig) -> AsyncIterator[OpenAILiveSession]:
+        """Start the Live protocol and gracefully finalize voice usage on exit."""
+        manager = self.session_manager
+        if manager._unloaded:
+            raise OpenAILiveError("GPT Live entry was unloaded")
+        async with asyncio.timeout(_START_TIMEOUT):
+            ws = await self._http_session.ws_connect(
+                _WEBSOCKET_URL,
+                headers={"Authorization": f"Bearer {self.settings[CONF_API_KEY]}"},
+                timeout=ClientWSTimeout(ws_close=_WS_CLOSE_TIMEOUT),
+                heartbeat=15,
+            )
+        session = OpenAILiveSession(ws, self.meter)
+        startup_done = manager._sessions[session] = asyncio.Event()
+        try:
+            try:
+                if manager._unloaded:
+                    raise OpenAILiveError("GPT Live entry was unloaded during startup")
+                history = manager._history.get(config.history_key) if config.history_key else None
+                messages = [message for turn in history[0] for message in turn] if history else []
+                async with asyncio.timeout(_START_TIMEOUT):
+                    await session.start(config, self.settings, messages)
+            finally:
+                startup_done.set()
+            if manager._unloaded:
+                raise OpenAILiveError("GPT Live entry was unloaded during startup")
+            yield session
+        finally:
+            close_task = session._begin_close()
+            close_task.add_done_callback(lambda _: manager._sessions.pop(session, None))
+            try:
+                await asyncio.shield(close_task)
+            finally:
+                if session.completed and config.history_key and not manager._unloaded:
+                    manager._remember(config.history_key, session)
 
 
 class OpenAILiveSession:

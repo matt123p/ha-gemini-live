@@ -21,11 +21,11 @@ from homeassistant.components import tts as ha_tts
 from homeassistant.core import Context
 import pytest
 
-from gemini_live import async_unload_entry
+from gemini_live import async_setup_entry, async_unload_entry
 from gemini_live.config_flow import _provider_schema
 from gemini_live.const import (
     DOMAIN,
-    OPENAI_LIVE_CLIENT_KEY,
+    GEMINI_SESSION_MANAGER_KEY,
     OPENAI_SYSTEM_INSTRUCTION,
     PROVIDER_OPENAI,
     PROVIDER_OPENAI_LIVE,
@@ -33,7 +33,12 @@ from gemini_live.const import (
 from gemini_live.conversation import GPTLiveConversationAgent
 from gemini_live.live import LiveConfig, LiveTool, LiveToolResponse
 from gemini_live.meter import BudgetExceeded, USAGE_OPTIONS, UsageMeter
-from gemini_live.openai_live import OpenAILiveClient, OpenAILiveError, voice_history_key
+from gemini_live.openai_live import (
+    OpenAILiveClient,
+    OpenAILiveError,
+    OpenAILiveSessionManager,
+    voice_history_key,
+)
 from gemini_live.runtime import LiveSessionManager, active_pipeline_context
 from gemini_live.stt import GPTLiveSTT
 from gemini_live.tts import GPTLiveTTS
@@ -106,7 +111,7 @@ def _client(*sockets, budget=None, **options):
     )
     meter = UsageMeter(SimpleNamespace(config=SimpleNamespace(currency="USD")), entry, Mock(), {})
     http = SimpleNamespace(ws_connect=AsyncMock(side_effect=sockets))
-    return OpenAILiveClient(http, settings, meter), http
+    return OpenAILiveClient(http, settings, OpenAILiveSessionManager(meter, settings)), http
 
 
 def _config(**kwargs):
@@ -124,6 +129,37 @@ def test_provider_forms_keep_live_and_realtime_distinct():
     realtime = _provider_schema(PROVIDER_OPENAI)({"api_key": "key"})
     assert realtime["model"].startswith("gpt-realtime")
     assert "backend_model" not in realtime
+
+
+async def test_entry_creates_separate_adapters_for_stt_and_conversation(monkeypatch):
+    http = SimpleNamespace(ws_connect=AsyncMock())
+    for module in ("gemini_live.conversation", "gemini_live.stt"):
+        monkeypatch.setattr(f"{module}.async_get_clientsession", lambda _hass: http)
+    store = SimpleNamespace(async_load=AsyncMock(return_value=None), async_save=AsyncMock())
+    monkeypatch.setattr("gemini_live.usage_store", lambda *_: store)
+    hass = FakeHass()
+    hass.config = SimpleNamespace(currency="USD")
+    hass.config_entries = SimpleNamespace(
+        async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True),
+    )
+    entry = SimpleNamespace(
+        entry_id="test-entry", title="GPT Live",
+        data={"provider": PROVIDER_OPENAI_LIVE, "api_key": "test-key"}, options={},
+        async_on_unload=Mock(), add_update_listener=Mock(),
+    )
+    assert await async_setup_entry(hass, entry)
+    try:
+        speech = GPTLiveSTT(entry)
+        speech.hass = hass
+        agent = GPTLiveConversationAgent(hass, entry)
+        voice_client = await speech._async_create_client("test-key")
+        text_client = await agent._async_create_client("test-key")
+        assert voice_client is not text_client
+        manager = hass.data[DOMAIN][entry.entry_id][GEMINI_SESSION_MANAGER_KEY]
+        assert voice_client.session_manager is text_client.session_manager is manager
+        http.ws_connect.assert_not_called()
+    finally:
+        assert await async_unload_entry(hass, entry)
 
 
 async def test_live_wire_configuration_and_native_audio():
@@ -273,7 +309,7 @@ async def test_close_drains_trailing_audio_despite_slow_playback(monkeypatch, fi
         async with client.connect(config):
             assert next_ws.sent[0]["session"]["input"][0]["content"][0]["text"] == "Hello world."
     finally:
-        client.unload()
+        await client.session_manager.async_close_all()
 
 
 async def test_final_media_limit_still_drains_billed_usage(monkeypatch):
@@ -295,7 +331,7 @@ async def test_final_media_limit_still_drains_billed_usage(monkeypatch):
 async def test_only_one_satellite_can_start_with_one_budget_slot_left():
     sockets = [LiveSocket(), LiveSocket()]
     client, _ = _client(*sockets, budget={"limit_day_requests": 1})
-    manager = LiveSessionManager(client.meter, close_after_turn=True)
+    manager = client.session_manager
 
     async def turn(chat):
         async with manager.acquire(chat, client, _config()) as live:
@@ -333,13 +369,12 @@ async def test_unload_saves_usage_for_starting_and_active_sessions(monkeypatch, 
     client, _ = _client(ws)
     hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
     hass.config_entries = SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True))
-    hass.data[DOMAIN][entity.entry.entry_id][OPENAI_LIVE_CLIENT_KEY] = client
-    manager_closed = asyncio.Event()
+    unload_started = asyncio.Event()
     close_all = manager.async_close_all
 
     async def close_manager():
+        unload_started.set()
         await close_all()
-        manager_closed.set()
 
     monkeypatch.setattr(manager, "async_close_all", close_manager)
     saved = []
@@ -354,7 +389,7 @@ async def test_unload_saves_usage_for_starting_and_active_sessions(monkeypatch, 
         async with asyncio.TaskGroup() as tasks:
             unload = tasks.create_task(asyncio.wait_for(async_unload_entry(hass, entity.entry), 1))
             if startup == "delayed_ack":
-                await asyncio.wait_for(manager_closed.wait(), 1)
+                await asyncio.wait_for(unload_started.wait(), 1)
                 assert not saved
                 ws.push("session.started", session={"id": "live-1"})
         assert unload.result()
@@ -448,7 +483,8 @@ async def test_start_rejection_closes_transport_without_sending_input():
 async def test_transcripts_survive_new_ha_ids_but_stay_scoped_and_expire(monkeypatch):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
     sockets = [LiveSocket() for _ in range(5)]
-    client, _ = _client(*sockets, context_expiry=0.15)
+    client, http = _client(*sockets, context_expiry=0.15)
+    next_client = OpenAILiveClient(http, client.settings, client.session_manager)
     first_key = voice_history_key("expired HA chat", "kitchen", "alice")
     new_key = voice_history_key("new HA chat", "kitchen", "alice")
     try:
@@ -466,7 +502,7 @@ async def test_transcripts_survive_new_ha_ids_but_stay_scoped_and_expire(monkeyp
             voice_history_key("new HA chat", "bedroom", "alice"),
             voice_history_key("new HA chat", "kitchen", "bob"),
         ):
-            async with client.connect(_config(history_key=key)):
+            async with next_client.connect(_config(history_key=key)):
                 pass
         assert sockets[1].sent[0]["session"]["input"] == [
             {"role": "user", "type": "message", "content": [{"type": "input_text", "text": "The lamp is blue."}]},
@@ -474,11 +510,11 @@ async def test_transcripts_survive_new_ha_ids_but_stay_scoped_and_expire(monkeyp
         ]
         assert sockets[2].sent[0]["session"]["input"] == sockets[3].sent[0]["session"]["input"] == []
         await asyncio.sleep(0.16)
-        async with client.connect(_config(history_key=new_key)):
+        async with next_client.connect(_config(history_key=new_key)):
             pass
         assert sockets[4].sent[0]["session"]["input"] == []
     finally:
-        client.unload()
+        await client.session_manager.async_close_all()
 
 
 @pytest.mark.parametrize(("transcribe_output", "follow_up_timeout"), [(False, 0.03), (True, 0.03), (False, 0)])
@@ -486,17 +522,12 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
     monkeypatch, transcribe_output, follow_up_timeout,
 ):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
-    hass = FakeHass()
-    entity, manager, turns = _make_entity(hass, {
-        "api_key": "k", "model": "gpt-live-1.2", "voice": "marin",
-        "follow_up_only_after_question": True, "follow_up_timeout": follow_up_timeout,
-        "llm_hass_api": [],
-        "transcribe": transcribe_output,
-    }, GPTLiveSTT)
-    manager.close_after_turn = True
     ws = LiveSocket()
     client, http = _client(ws)
-    _bind_client(entity, client)
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, follow_up_only_after_question=True,
+        follow_up_timeout=follow_up_timeout, transcribe=transcribe_output,
+    )
     monkeypatch.setattr("gemini_live.stt.active_pipeline_context", lambda *_: ("chat", "kitchen", None, None))
     assert entity.audio_processing.requires_external_vad
     mic = MicStream()
@@ -567,21 +598,15 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
         assert http.ws_connect.await_count == 1
     finally:
         await manager.async_close_all()
-        client.unload()
         turns.clear()
 
 
 async def test_identical_display_prefixes_cannot_cross_satellite_audio(monkeypatch):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
-    hass = FakeHass()
-    entity, manager, turns = _make_entity(hass, {
-        "api_key": "k", "model": "gpt-live-1.2", "voice": "marin",
-        "transcribe": True, "llm_hass_api": [],
-    }, GPTLiveSTT)
-    manager.close_after_turn = True
     sockets = [LiveSocket(), LiveSocket()]
     client, _ = _client(*sockets)
-    _bind_client(entity, client)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe=True)
+    monkeypatch.setattr("gemini_live.stt.active_pipeline_context", active_pipeline_context)
     playback = GPTLiveTTS(entity.entry)
     playback.hass = hass
     agent = GPTLiveConversationAgent(hass, entity.entry)
@@ -659,7 +684,6 @@ async def test_identical_display_prefixes_cannot_cross_satellite_audio(monkeypat
             assert b"".join(chunks[1:]) == resample_24k_to_16k(expected_audio[index])
     finally:
         await manager.async_close_all()
-        client.unload()
         turns.clear()
 
 
@@ -677,12 +701,12 @@ async def test_hard_session_limit_closes_even_when_turn_never_finishes(monkeypat
 
 def _voice_pipeline(client, monkeypatch, **config):
     hass = FakeHass()
-    entity, manager, turns = _make_entity(hass, {
+    entity, _, turns = _make_entity(hass, {
         "api_key": "test-key", "model": "gpt-live-1.2", "voice": "marin",
         "llm_hass_api": [], **config,
     }, GPTLiveSTT)
-    manager.close_after_turn = True
-    manager.meter = client.meter
+    manager = client.session_manager
+    hass.data[DOMAIN][entity.entry.entry_id][GEMINI_SESSION_MANAGER_KEY] = manager
     _bind_client(entity, client)
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
@@ -724,7 +748,6 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
-        client.unload()
         turns.clear()
 
 
@@ -750,7 +773,6 @@ async def test_wav_onset_sends_pcm_without_unwrapping_it_again(monkeypatch):
         assert b"".join(chunk for chunk in chunks if any(chunk)) == resample_16k_to_24k(pcm)
     finally:
         await manager.async_close_all()
-        client.unload()
         turns.clear()
 
 
@@ -780,7 +802,6 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
         assert b"".join([chunk async for chunk in turn.audio.async_chunks()]) == PCM + QUIET_PCM + PCM
     finally:
         await manager.async_close_all()
-        client.unload()
         turns.clear()
 
 
@@ -890,7 +911,6 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
-        client.unload()
         turns.clear()
 
 
@@ -912,7 +932,6 @@ async def test_backend_tokens_without_audible_pcm_are_diagnosed(monkeypatch, cap
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
-        client.unload()
         turns.clear()
 
 
@@ -962,7 +981,6 @@ async def test_stt_waits_for_delegated_speech_after_microphone_ends(monkeypatch)
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
-        client.unload()
         turns.clear()
 
 
@@ -1017,11 +1035,10 @@ async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history
         await asyncio.gather(*hass.background_tasks)
         assert call.await_count == 1
         assert ws.close_sent.is_set()
-        history, _ = client._history[voice_history_key("chat", "kitchen", None)]
+        history, _ = manager._history[voice_history_key("chat", "kitchen", None)]
         assert history[-1][-1]["content"][0]["text"] == "One moment. The desk lamp is on."
     finally:
         await manager.async_close_all()
-        client.unload()
         turns.clear()
 
 
@@ -1056,10 +1073,9 @@ async def test_stt_delegation_has_its_own_deadline_and_quiet_does_not_finish_it(
         audio = b"".join([chunk async for chunk in turn.audio.async_chunks()])
         assert audio == (PCM + QUIET_PCM + PCM if finish_backend else PCM)
         assert manager.should_continue_conversation("chat") is finish_backend
-        assert bool(client._history) is finish_backend
+        assert bool(manager._history) is finish_backend
     finally:
         await manager.async_close_all()
-        client.unload()
         turns.clear()
 
 
@@ -1112,7 +1128,6 @@ async def test_live_socket_deadline_does_not_wait_for_resistant_ha_tool(monkeypa
         release.set()
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
-        client.unload()
         turns.clear()
 
 
@@ -1373,5 +1388,4 @@ async def test_real_typed_caller_uses_live_speech_or_exact_backend_and_waits_for
             assert not answer.continue_conversation
     finally:
         await manager.async_close_all()
-        client.unload()
         turns.clear()

@@ -81,7 +81,6 @@ from .const import (
     GEMINI_TURN_STORE_KEY,
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
-    OPENAI_LIVE_CLIENT_KEY,
     OPENAI_LIVE_FOLLOW_UP_TIMEOUT,
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
@@ -1978,7 +1977,11 @@ class GPTLiveSTT(LiveModelSTT):
         return False
 
     async def _async_create_client(self, api_key: str) -> OpenAILiveClient:
-        return self.hass.data[self.integration_domain][self.entry.entry_id][OPENAI_LIVE_CLIENT_KEY]
+        return OpenAILiveClient(
+            async_get_clientsession(self.hass),
+            {**self.entry.data, **self.entry.options},
+            self.hass.data[self.integration_domain][self.entry.entry_id][self.session_manager_key],
+        )
 
 
 class QwenRealtimeSTT(LiveModelSTT):

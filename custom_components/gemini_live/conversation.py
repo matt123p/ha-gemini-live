@@ -53,7 +53,6 @@ from .const import (
     GEMINI_TURN_STORE_KEY,
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
-    OPENAI_LIVE_CLIENT_KEY,
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
@@ -742,8 +741,11 @@ class GPTLiveConversationAgent(LiveModelConversationAgent):
     error_response = "Sorry, I could not get a response from GPT Live."
 
     async def _async_create_client(self, api_key: str) -> OpenAILiveClient:
-        """Reuse the entry adapter so typed and spoken turns share its lifecycle."""
-        return self.hass.data[self.integration_domain][self.entry.entry_id][OPENAI_LIVE_CLIENT_KEY]
+        return OpenAILiveClient(
+            async_get_clientsession(self.hass),
+            {**self.entry.data, **self.entry.options},
+            self.hass.data[self.integration_domain][self.entry.entry_id][self.session_manager_key],
+        )
 
 
 class QwenRealtimeConversationAgent(LiveModelConversationAgent):
