@@ -39,10 +39,15 @@ from gemini_live.openai_live import (
     OpenAILiveSessionManager,
     voice_history_key,
 )
-from gemini_live.runtime import LiveSessionManager, active_pipeline_context
+from gemini_live.runtime import AudioStream, LiveSessionManager, active_pipeline_context
 from gemini_live.stt import GPTLiveSTT
 from gemini_live.tts import GPTLiveTTS
-from gemini_live.utils import pcm_to_wav, resample_16k_to_24k, resample_24k_to_16k
+from gemini_live.utils import (
+    PCMStreamResampler,
+    pcm_to_wav,
+    resample_16k_to_24k,
+    resample_24k_to_16k,
+)
 from test_follow_up_handoff import RecordingChatLog
 from test_runtime import _hass_with_pipeline_runs, _pipeline_run
 from test_stt_barge_in import FakeHass, MicStream, _bind_client, _make_entity, _metadata
@@ -632,7 +637,10 @@ async def test_identical_display_prefixes_cannot_cross_satellite_audio(monkeypat
     monkeypatch.setattr("gemini_live.conversation.tts.get_engine_instance", lambda *_: playback)
     runs, tasks = [], []
     prefix = "Here is your response, starting with the same words on both satellites. "
-    expected_audio = [PCM, b"\x00\x08" * 3200]
+    samples = [1000 + (index * 3571) % 3203 for index in range(3203)]
+    expected_audio = [
+        struct.pack("<3203h", *(sign * sample for sample in samples)) for sign in (1, -1)
+    ]
     try:
         for index, ws in enumerate(sockets):
             runs.append(_pipeline_run(
@@ -649,7 +657,9 @@ async def test_identical_display_prefixes_cannot_cross_satellite_audio(monkeypat
 
         for index, ws in enumerate(sockets):
             ws.push("session.input_transcript.delta", delta="Say something")
-            ws.push("session.output_audio.delta", delta=base64.b64encode(expected_audio[index]).decode())
+            audio = expected_audio[index]
+            for payload in (audio[:1678], audio[1678:3796], audio[3796:]):
+                ws.push("session.output_audio.delta", delta=base64.b64encode(payload).decode())
             ws.push("session.output_transcript.delta", delta=prefix)
             ws.push("session.output_transcript.delta", delta=f"Satellite {index}.")
 
@@ -813,9 +823,28 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
     parser = module_from_spec(spec)
     spec.loader.exec_module(parser)
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
-    ws = LiveSocket()
+    ws = LiveSocket(final_seconds=None)
+    samples = struct.pack("<6553h", *(1000 + (index * 3571) % 6553 for index in range(6553)))
+    first, rest = samples[:4600], samples[4600:]
+    pause = b"\x10\x00" * 317
+    repeated = rest[500:702]
+    expected = first + repeated * 2 + pause + rest
+    ws.trailing = [
+        ("session.output_audio.delta", {"delta": base64.b64encode(payload).decode()})
+        for payload in (rest[401:402], rest[402:3403], rest[3403:], QUIET_PCM)
+    ]
     client, _ = _client(ws)
     hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe=False)
+    adapter_pcm = bytearray()
+    add_chunk = AudioStream.add_chunk
+
+    async def record_chunk(self, chunk, sample_rate):
+        assert sample_rate == 24000
+        assert len(chunk) % 2 == 0
+        adapter_pcm.extend(chunk)
+        await add_chunk(self, chunk, sample_rate)
+
+    monkeypatch.setattr(AudioStream, "add_chunk", record_chunk)
     ffmpeg_bin = shutil.which("ffmpeg")
     if rate == 48000 and ffmpeg_bin is None:
         pytest.skip("ffmpeg is required for Core to render Hassmic's 48 kHz WAV")
@@ -860,54 +889,78 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
         await asyncio.wait_for(ws.started.wait(), 1)
         if rate == 16000:
             ws.push("session.input_transcript.delta", delta="Hello")
-        ws.push("session.output_audio.delta", delta=AUDIO)
+        # Split PCM samples at event boundaries, including into the close drain.
+        payloads = (
+            QUIET_PCM + first[:1], first[1:1380], first[1380:-1], first[-1:],
+            repeated, repeated, pause, rest[:401],
+        )
+        for index, payload in enumerate(payloads):
+            ws.push(
+                "session.output_audio.delta", event_id=f"audio-{index}",
+                delta=base64.b64encode(payload).decode(),
+            )
         speech = await asyncio.wait_for(result, 1)
         if rate != 16000:
             assert speech.text.startswith("-- gemini live --")
-        answer = await agent._async_handle_message(
+        answer_task = asyncio.create_task(agent._async_handle_message(
             SimpleNamespace(text=speech.text, language="en", conversation_id="chat"),
             RecordingChatLog(),
-        )
+        ))
+
+        app = web.Application()
+        view = ha_tts.TextToSpeechView(core_tts)
+
+        async def get_audio(request):
+            assert request.version == HttpVersion10
+            return await view.get(request, request.match_info["token"])
+
+        app.router.add_get(view.url, get_audio)
+        async with (
+            TestClient(
+                TestServer(app), version=HttpVersion10, timeout=ClientTimeout(total=5)
+            ) as http,
+            http.get(stream.url, headers={"Connection": "close"}) as response,
+        ):
+            assert response.status == 200 and "Transfer-Encoding" not in response.headers
+            assert response.content_type in ("audio/wav", "audio/x-wav")
+            prefix = await response.content.readexactly(128)
+            assert prefix[:4] == b"RIFF"
+            async with http.get(stream.url, headers={"Connection": "close"}) as concurrent:
+                assert concurrent.status == 200
+                assert not ws.closed
+                await asyncio.wait_for(ws.close_sent.wait(), 1)
+                ws.push("session.closed", reason="close_requested", usage={"seconds": 4})
+                audio, other = await asyncio.gather(response.read(), concurrent.read())
+            audio = prefix + audio
+            assert audio == other
+            async with http.get(stream.url, headers={"Connection": "close"}) as replay:
+                assert replay.status == 200 and await replay.read() == audio
+
+        answer = await answer_task
         await processor.text_to_speech(answer.response.speech["plain"]["speech"])
         assert [event.type for event in events] == [PipelineEventType.TTS_START, PipelineEventType.TTS_END]
         tts_output = events[-1].data["tts_output"]
         assert tts_output["mime_type"] in ("audio/wav", "audio/x-wav")
         result_stream = ha_tts.async_get_stream(hass, tts_output["token"])
         assert result_stream is stream and stream.extension == "wav"
-        if rate == 16000:
-            pcm = bytearray()
-            async for chunk, _ in parser.stream_wav(
-                result_stream.async_stream_result(), expected_channels=1,
-                expected_width=2, expected_sample_rate=rate,
-            ):
-                pcm.extend(chunk)
-            assert pcm == resample_24k_to_16k(PCM)
-        else:
-            app = web.Application()
-            view = ha_tts.TextToSpeechView(core_tts)
+        assert adapter_pcm == expected
+        assert struct.unpack("<4sI4s4sIHHIIHH4sI", audio[:44]) == (
+            b"RIFF", 0xFFFFFFFF, b"WAVE", b"fmt ", 16, 1, 1, rate, rate * 2, 2, 16,
+            b"data", 0xFFFFFFFF,
+        )
 
-            async def get_audio(request):
-                assert request.version == HttpVersion10
-                return await view.get(request, request.match_info["token"])
+        async def body_chunks():
+            for offset in range(0, len(audio), 1023):
+                yield audio[offset : offset + 1023]
 
-            app.router.add_get(view.url, get_audio)
-            async with (
-                TestClient(
-                    TestServer(app), version=HttpVersion10, timeout=ClientTimeout(total=5)
-                ) as http,
-                http.get(tts_output["url"], headers={"Connection": "close"}) as response,
-            ):
-                assert response.status == 200 and response.content_type == tts_output["mime_type"]
-                pcm = bytearray()
-                async for chunk, _ in parser.stream_wav(
-                    response.content.iter_chunked(1024), expected_channels=1,
-                    expected_width=2, expected_sample_rate=rate,
-                ):
-                    pcm.extend(chunk)
-            if rate == 24000:
-                assert pcm == PCM
-            else:
-                assert any(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+        pcm = bytearray()
+        async for chunk, _ in parser.stream_wav(
+            body_chunks(), expected_channels=1, expected_width=2, expected_sample_rate=rate,
+        ):
+            pcm.extend(chunk)
+        resampler = PCMStreamResampler(rate)
+        assert pcm == resampler.process(expected, 24000) + resampler.flush()
+        assert len(audio) == 44 + len(pcm)
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)

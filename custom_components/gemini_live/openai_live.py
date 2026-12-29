@@ -219,6 +219,7 @@ class OpenAILiveSession:
         self._last_speech: float | None = None
         self._result_due: float | None = None
         self._quiet_pcm = bytearray()
+        self._partial_output_sample = b""
         self._input_pcm_bytes = 0
         self._output_pcm_bytes = 0
         self._response_timeout = DEFAULT_RESPONSE_TIMEOUT
@@ -439,9 +440,12 @@ class OpenAILiveSession:
         if event["type"] == "session.output_audio.delta":
             audio = base64.b64decode(event["delta"], validate=True)
             self._output_pcm_bytes += len(audio)
+            # Keep PCM16 samples intact even when a delta ends mid-sample.
+            audio = self._partial_output_sample + audio
             samples = len(audio) // 2
+            audio, self._partial_output_sample = audio[:samples * 2], audio[samples * 2:]
             if not samples or sum(
-                sample * sample for (sample,) in struct.iter_unpack("<h", audio[:samples * 2])
+                sample * sample for (sample,) in struct.iter_unpack("<h", audio)
             ) < samples * _OUTPUT_RMS_FLOOR ** 2:
                 if self._last_speech is not None:
                     room = _QUIET_PCM_LIMIT - len(self._quiet_pcm)
