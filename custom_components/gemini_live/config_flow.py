@@ -453,7 +453,7 @@ def _provider_schema(
         vol.Optional(
             CONF_SYSTEM_INSTRUCTION,
             description={"suggested_value": current.get(CONF_SYSTEM_INSTRUCTION, "")},
-        ): str,
+        ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
         vol.Optional(
             CONF_DETAILED_LOGGING,
             default=current.get(CONF_DETAILED_LOGGING, False),
