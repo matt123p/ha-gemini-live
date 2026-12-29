@@ -122,8 +122,17 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 3. Keep **Assist** selected under **LLM APIs** for Home Assistant control and use
    the matching **GPT Live** conversation, STT, and TTS entities in your pipeline.
 
-GPT Live opens a fresh connection after speech or typed input and keeps recent
-context locally for follow-ups. OpenAI bills active voice time separately from
+GPT Live normally opens a fresh connection after speech or typed input and keeps
+recent context locally for follow-ups. A new spoken request on the same satellite
+and user can take over a reply that's still being generated. When Home Assistant
+identifies an Assist cancellation as a satellite abort, GPT Live may keep that
+connection open for up to three seconds for new speech. Otherwise it closes
+immediately on cancellation unless the new request has already claimed it.
+Already-generated playback cuts start a fresh turn. Assist discards audio it
+has not handed off yet; audio already sent to the satellite is up to its player.
+GPT Live does not label primary WebSocket audio by turn.
+
+OpenAI bills active voice time separately from
 [delegated work](https://developers.openai.com/api/docs/guides/live-delegation);
 see [Live session pricing](https://developers.openai.com/api/docs/pricing#live-session-duration).
 

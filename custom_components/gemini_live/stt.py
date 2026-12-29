@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 from typing import Any
 
+from homeassistant.components import assist_pipeline
 from homeassistant.components.stt import (
     AudioBitRates,
     AudioChannels,
@@ -123,6 +124,11 @@ from .meter import BudgetExceeded
 from .utils import set_detailed_logging
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_satellite_abort(error: asyncio.CancelledError) -> bool:
+    marker = getattr(assist_pipeline, "SATELLITE_ABORT", None)
+    return marker is not None and error.args == (marker,)
 
 # Target optimal chunk payload size (100ms of 16kHz 16-bit mono PCM = 3200 bytes)
 OPTIMAL_STREAM_CHUNK_SIZE = 3200
@@ -709,7 +715,7 @@ class LiveModelSTT(SpeechToTextEntity):
         started_at = time.monotonic()
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
         session_manager = entry_data[self.session_manager_key]
-        if await session_manager.async_prepare_for_new_turn(conversation_id):
+        if not self.uses_openai_live and await session_manager.async_prepare_for_new_turn(conversation_id):
             _LOGGER.info(
                 "[turn=%s] stopped previous provider listener for conversation %s",
                 turn_id,
@@ -717,7 +723,8 @@ class LiveModelSTT(SpeechToTextEntity):
             )
         # reset_conversation consumes the previous turn's invitation to listen.
         profile = session_manager.follow_up_profile(conversation_id, device_id)
-        session_manager.reset_conversation(conversation_id)
+        if not self.uses_openai_live:
+            session_manager.reset_conversation(conversation_id)
         turn_store = entry_data[self.turn_store_key]
         active_chat_session = chat_session.current_session.get()
         if (
@@ -927,8 +934,26 @@ class LiveModelSTT(SpeechToTextEntity):
         )
         await_turn_completion = only_after_question or self.uses_openai_live
         producer = asyncio.current_task()
+        playback_stopped = False
+
+        def cancel_playback() -> None:
+            if not playback_stopped:
+                producer.cancel()
+
+        def stop_playback() -> None:
+            nonlocal playback_stopped
+            playback_stopped = True
+            response_audio_stream.interrupt()
+            response_audio_stream.finish()
+
+        def cancel_pipeline(error: asyncio.CancelledError) -> None:
+            if _is_satellite_abort(error):
+                session_manager.abort_voice_turn(producer)
+            if not producer.cancelling():
+                producer.cancel()
+
         response_audio_stream = AudioStream(
-            producer.cancel
+            cancel_playback
             if self.uses_openai_live and producer is not None
             else lambda: session_manager.cancel_conversation(self.hass, conversation_id),
             pause_before_consumer=not (transcribe_output or await_turn_completion),
@@ -1026,6 +1051,7 @@ class LiveModelSTT(SpeechToTextEntity):
             conversation_id,
             client,
             live_config,
+            **({"stop_playback": stop_playback} if self.uses_openai_live else {}),
         ) as session:
             _clear_api_issues(self.hass, self.entry, self.integration_domain)
             _LOGGER.warning(
@@ -1211,6 +1237,8 @@ class LiveModelSTT(SpeechToTextEntity):
                             )
 
                             for call in function_calls:
+                                if playback_stopped:
+                                    return
                                 tool_name = call.name or ""
                                 tool_args = call.arguments
                                 call_id = call.call_id
@@ -1301,7 +1329,7 @@ class LiveModelSTT(SpeechToTextEntity):
                                     LiveToolResponse(tool_name, call_id, tool_result)
                                 )
 
-                            if function_responses:
+                            if function_responses and not playback_stopped:
                                 _LOGGER.warning(
                                     "[turn=%s] sending %d tool response(s) to the live model",
                                     turn_id,
@@ -1500,6 +1528,7 @@ class LiveModelSTT(SpeechToTextEntity):
                         assistant_text_stream=handoff_stream,
                         speech_profile=turn_profile,
                         tts_token=tts_token,
+                        on_cancel=cancel_pipeline if self.uses_openai_live else None,
                     )
                 )
                 if not result_future.done():
@@ -1833,7 +1862,10 @@ class LiveModelSTT(SpeechToTextEntity):
         task.add_done_callback(set_final_result)
         try:
             return await result_future
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as err:
+            if self.uses_openai_live and _is_satellite_abort(err):
+                entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
+                entry_data[self.session_manager_key].abort_voice_turn(task)
             task.cancel()
             raise
 

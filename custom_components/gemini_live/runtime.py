@@ -49,6 +49,7 @@ class PipelineTurn:
     complete_conversation: bool = False
     speech_profile: SpeechProfile | None = None
     tts_token: str | None = None
+    on_cancel: Callable[[asyncio.CancelledError], None] | None = None
 
 
 class AudioStream:

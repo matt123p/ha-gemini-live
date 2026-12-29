@@ -767,6 +767,7 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
     "boundary", ["mid-input", "stt-abort", "settled-abort", "generating", "playing"],
 )
 async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypatch, boundary):
+    monkeypatch.setattr("gemini_live.openai_live.OpenAILiveSession.can_handoff", False)
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02 if boundary == "playing" else 10)
     settled = boundary in ("playing", "settled-abort")
     first = LiveSocket(final_seconds=5 if settled else None)
@@ -859,6 +860,176 @@ async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypa
             assert [
                 (item["role"], item["content"][0]["text"]) for turn in history for item in turn
             ] == [*expected, ("user", "How large is it?")]
+    finally:
+        if playback is not None:
+            await playback.aclose()
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        turns.clear()
+
+
+@pytest.mark.parametrize(
+    "ordering", [
+        "overlap", "abort-first", "intent-abort", "expired", "unmarked",
+        "no-input", "wrong-user", "unload",
+    ],
+)
+async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering):
+    from homeassistant.components import assist_pipeline
+
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.06)
+    if ordering in ("expired", "wrong-user"):
+        monkeypatch.setattr("gemini_live.openai_live._ABORT_HANDOFF_LIMIT", 0.1)
+    old, fresh = LiveSocket(final_seconds=5), LiveSocket(final_seconds=7)
+    client, http = _client(old, fresh)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
+    context = ["old-chat", "kitchen", Context(user_id="alice"), None]
+    monkeypatch.setattr("gemini_live.stt.active_pipeline_context", lambda *_: tuple(context))
+    call = AsyncMock(return_value={"success": True})
+    api = SimpleNamespace(tools=[], api_prompt="", custom_serializer=None, async_call_tool=call)
+    monkeypatch.setattr("gemini_live.stt._async_load_selected_llm_apis", AsyncMock(return_value=api))
+    scope = voice_history_key("old-chat", "kitchen", "alice")
+    playback = None
+    try:
+        async with asyncio.timeout(3):
+            first = _start_voice(entity)
+            await old.started.wait()
+            if ordering != "no-input":
+                old.push("session.input_transcript.delta", delta="First", start_ms=100, end_ms=300)
+            if ordering == "overlap":
+                old.push("session.output_audio.delta", delta=AUDIO)
+                old.push("session.output_audio.delta", delta=AUDIO)
+                result = await first
+                turn = turns.take_voice_turn("old-chat", result.text)
+                playback = turn.audio.async_chunks()
+                assert await anext(playback) == PCM
+            else:
+                # The ESPHome abort cancels the real Assist STT entry point
+                # before the new run starts reading its microphone.
+                while True:
+                    scoped = manager._scope_turns[scope]
+                    if scoped.session and (
+                        scoped.session.can_handoff or (
+                            ordering == "no-input" and scoped.session._input_ended_at is not None
+                        )
+                    ):
+                        break
+                    await asyncio.sleep(0)
+                reason = (
+                    getattr(assist_pipeline, "SATELLITE_ABORT", None)
+                    if ordering != "unmarked" else None
+                )
+                if ordering == "intent-abort":
+                    old.push("session.output_audio.delta", delta=AUDIO)
+                    result = await first
+                    agent = GPTLiveConversationAgent(hass, entity.entry)
+                    agent.entity_id = "conversation.gpt_live"
+                    intent = asyncio.create_task(agent._async_handle_message(
+                        SimpleNamespace(text=result.text, language="en", conversation_id="old-chat"),
+                        RecordingChatLog(),
+                    ))
+                    while any(getattr(item.key, "user_text", None) == result.text for item in turns._pending):
+                        await asyncio.sleep(0)
+                    intent.cancel(reason)
+                    first = intent
+                else:
+                    first.cancel(reason)
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                if reason is not None and ordering != "no-input":
+                    assert not old.close_sent.is_set()
+                    assert scoped.expires is not None
+                    deadline = scoped.expires
+                    manager.abort_voice_turn(scoped.task)
+                    assert scoped.expires is deadline
+                if ordering == "unload":
+                    await manager.async_close_all()
+                    assert old.closed and client.meter.snapshot()["day_voice_seconds"] == 5
+                    return
+                if ordering not in ("abort-first", "intent-abort", "wrong-user") or reason is None:
+                    await old.transport_closed.wait()
+            reuse = ordering == "overlap" or (
+                ordering in ("abort-first", "intent-abort") and hasattr(assist_pipeline, "SATELLITE_ABORT")
+            )
+            target = old if reuse else fresh
+            context[0] = "old-chat" if ordering == "abort-first" else "new-chat"
+            if ordering == "wrong-user":
+                context[2] = Context(user_id="bob")
+            second = _start_voice(entity)
+            if reuse:
+                while True:
+                    scoped = manager._scope_turns[scope]
+                    if scoped.session and scoped.session._handoff and scoped.session._handoff_mic_sent:
+                        break
+                    await asyncio.sleep(0)
+                old.push("session.output_audio.delta", delta=base64.b64encode(PCM + b"\x01").decode())
+                old.push("session.output_transcript.delta", delta="Discard this.")
+                old.push("session.delegation.created", offset_ms=200, delegation={
+                    "id": "stale", "response_id": "old-response",
+                })
+                old.backend("response.output_item.done", delegation_id="stale", response_id="old-response", item={
+                    "type": "function_call", "name": "HassTurnOn", "call_id": "stale-call", "arguments": "{}",
+                })
+                if playback is not None:
+                    assert await anext(playback, None) is None
+            else:
+                await fresh.started.wait()
+                seed = fresh.sent[0]["session"]["input"]
+                if ordering in ("no-input", "wrong-user"):
+                    assert not seed
+                else:
+                    assert seed[0]["content"][0]["text"] == "First"
+            target.push("session.input_transcript.delta", delta="Second", start_ms=800, end_ms=1000)
+            if reuse:
+                for _ in range(2):
+                    old.backend(
+                        "response.completed", delegation_id="stale",
+                        response={"id": "old-response", "usage": {"total_tokens": 9}},
+                    )
+            if ordering == "overlap":
+                old.push("session.delegation.created", offset_ms=1000, delegation={
+                    "id": "new", "response_id": "new-response",
+                })
+                old.backend(
+                    "response.output_item.done", delegation_id="new", response_id="new-response",
+                    item={"type": "function_call", "name": "HassTurnOn", "call_id": "new-call", "arguments": "{}"},
+                )
+                old.backend(
+                    "response.completed", delegation_id="new",
+                    response={"id": "new-response", "usage": {"total_tokens": 1}},
+                )
+                while not any(frame["type"] == "response.create" for frame in old.sent):
+                    await asyncio.sleep(0)
+                old.backend(
+                    "response.completed", delegation_id="new",
+                    response={"id": "new-continuation", "usage": {"total_tokens": 1}},
+                )
+            target.push("session.output_transcript.delta", delta="New reply.")
+            reply = base64.b64encode(b"\x02" + PCM).decode() if reuse else AUDIO
+            target.push("session.output_audio.delta", delta=reply)
+            result = await second
+            assert result.text == "Second"
+            turn = turns.take_voice_turn(context[0], result.text)
+            assert [chunk async for chunk in turn.audio.async_chunks()] == [PCM]
+            await target.transport_closed.wait()
+            await old.transport_closed.wait()
+            assert http.ws_connect.await_count == (1 if reuse else 2)
+            assert [event["type"] for event in old.sent].count("session.start") == 1
+            assert [event["type"] for event in old.sent].count("session.close") == 1
+            input_frames = [
+                base64.b64decode(event["audio"])
+                for event in old.sent if event["type"] == "session.input_audio.append"
+            ]
+            assert b"".join(frame for frame in input_frames if any(frame)) == (
+                resample_16k_to_24k(PCM) * (2 if reuse else 1)
+            )
+            assert client.meter.snapshot()["day_voice_seconds"] == (5 if reuse else 12)
+            tokens = (9 if reuse else 0) + (2 if ordering == "overlap" else 0)
+            assert client.meter.snapshot().get("day_tokens", 0) == tokens
+            assert [
+                event["item"]["call_id"] for event in old.sent if event["type"] == "response.item.create"
+            ] == (["new-call"] if ordering == "overlap" else [])
+            assert call.await_count == int(ordering == "overlap")
     finally:
         if playback is not None:
             await playback.aclose()

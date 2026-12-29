@@ -623,17 +623,22 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     if not received_text:
                         yield {"content": fallback_assistant_text}
 
-                if speech_key is None:
-                    async for _content in chat_log.async_add_delta_content_stream(
-                        self.entity_id,
-                        transcript_deltas(),
-                    ):
-                        pass
-                else:
-                    # Without a run stream only the result speech can carry
-                    # the key. Keep the display transcript in the chat log.
-                    async for _chunk in voice_turn.assistant_text_stream.async_chunks():
-                        pass
+                try:
+                    if speech_key is None:
+                        async for _content in chat_log.async_add_delta_content_stream(
+                            self.entity_id,
+                            transcript_deltas(),
+                        ):
+                            pass
+                    else:
+                        # Without a run stream only the result speech can carry
+                        # the key. Keep the display transcript in the chat log.
+                        async for _chunk in voice_turn.assistant_text_stream.async_chunks():
+                            pass
+                except asyncio.CancelledError as err:
+                    if voice_turn.on_cancel:
+                        voice_turn.on_cancel(err)
+                    raise
                 assistant_text = (
                     voice_turn.assistant_text_stream.text or fallback_assistant_text
                 )
