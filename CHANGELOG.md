@@ -4,6 +4,8 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+## 1.0.15
+
 ### Clearer speech at the satellite’s playback rate
 
 Thanks to [@oerlich](https://github.com/oerlich), author of
@@ -21,9 +23,8 @@ testing it on speakers.
 
 ### Voice entities
 
-- Fixed silent replies when Home Assistant cannot find a translated
-  text-to-speech name. All providers now fall back to “Text to speech”
-  so Home Assistant can start playback.
+- All providers fall back to “Text to speech” when Home Assistant cannot
+  find a translated engine name, so replies still play.
 - Moved Gemini voice discovery off Home Assistant’s event loop and fixed a
   warning about how the integration registers the device manufacturer.
 - Grouped speech-to-text, text-to-speech and conversation entities with
@@ -73,7 +74,10 @@ in [PR #27](https://github.com/matt123p/ha-gemini-live/pull/27).
   when no new request arrives. Each integration entry keeps at most 20
   pending results.
 
-### Other changes
+### Qwen China and Chinese translations
+
+Thanks to [@Desmond-Dong](https://github.com/Desmond-Dong) for both changes
+in [PR #32](https://github.com/matt123p/ha-gemini-live/pull/32).
 
 - Added **Qwen China** as a new provider. It uses the China mainland Qwen
   Omni Realtime endpoint (Beijing region) from the Alibaba Cloud console,
@@ -84,6 +88,8 @@ in [PR #27](https://github.com/matt123p/ha-gemini-live/pull/27).
 - Added Simplified Chinese (`zh-Hans`) and Traditional Chinese (`zh-Hant`)
   translations for the config flow, options flow, error messages, and repair
   issues.
+
+### Other changes
 
 - Strengthened the prompt and `keep_listening` tool description for conditional
   follow-ups. The assistant is now instructed to clarify ambiguous requests

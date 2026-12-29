@@ -115,6 +115,10 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 
 ### QwenCloud setup
 
+For a mainland China account in the Beijing region, choose **Qwen China**
+instead of **QwenCloud** and use the key for that region. The model and voice
+choices are the same. Existing QwenCloud entries use the international endpoint.
+
 1. Sign in to the [QwenCloud console](https://home.qwencloud.com/) and follow
    the [first API call guide](https://docs.qwencloud.com/developer-guides/getting-started/first-api-call)
    to create an API key and prepare your account for API usage.
