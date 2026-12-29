@@ -163,9 +163,11 @@ OPENAI_SYSTEM_INSTRUCTION = (
 OPENAI_LIVE_DELEGATION_INSTRUCTION = (
     "Speak in the user's language. Ask a question only when you need more "
     "information. Delegate Home Assistant actions, state lookups, and requests to end or "
-    "continue listening to the backend. Let the backend use its tools; wait for "
-    "its result before reporting an outcome. Keep quiet until there is a request "
-    "and avoid spoken progress acknowledgments or filler."
+    "continue listening to the backend. Delegate promptly without waiting for "
+    "speech to finish. While the work is still pending, give one brief spoken "
+    "acknowledgment of what you are doing. If the result is already available, "
+    "skip the acknowledgment and report the result directly. Never claim success "
+    "before the backend confirms it. Keep quiet until there is a request and avoid filler."
 )
 OPENAI_LIVE_FOLLOW_UP_INSTRUCTION = (
     " When you need the caller to answer a question, delegate opening "

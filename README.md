@@ -132,6 +132,11 @@ Already-generated playback cuts start a fresh turn. Assist discards audio it
 has not handed off yet; audio already sent to the satellite is up to its player.
 GPT Live does not label primary WebSocket audio by turn.
 
+For the earliest spoken progress on satellites that fetch streaming TTS, leave
+**Transcribe replies** off. With transcripts enabled, Assist can wait for more
+than 60 characters before notifying the satellite to fetch the audio. A short
+acknowledgment can therefore be delivered together with the final reply.
+
 OpenAI bills active voice time separately from
 [delegated work](https://developers.openai.com/api/docs/guides/live-delegation);
 see [Live session pricing](https://developers.openai.com/api/docs/pricing#live-session-duration).

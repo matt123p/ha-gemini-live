@@ -37,7 +37,7 @@ from homeassistant.helpers.issue_registry import (
 
 from .compat import supports_tts_interruption
 from .gemini import GeminiLiveClient, async_create_gemini_client
-from .live import LiveConfig, LiveTool, LiveToolResponse
+from .live import LiveConfig, LiveTool, LiveToolCall, LiveToolResponse
 from .const import (
     CONF_API_KEY,
     CONF_AWS_SECRET_ACCESS_KEY,
@@ -1149,13 +1149,100 @@ class LiveModelSTT(SpeechToTextEntity):
                     )
                     raise
 
-            async def receive_responses() -> None:
+            tool_worker_stopping = False
+            replacement_response_pending = False
+
+            async def handle_tool_calls(function_calls: list[LiveToolCall]) -> None:
+                nonlocal audio_response_bytes, audio_response_chunk_count
+                nonlocal sound_selected, replacement_response_pending
+                function_responses = []
+                _LOGGER.warning("[turn=%s] tool_call count=%d", turn_id, len(function_calls))
+
+                for call in function_calls:
+                    if tool_worker_stopping or playback_stopped or (
+                        self.uses_openai_live and not session.is_open
+                    ):
+                        return
+                    tool_name = call.name or ""
+                    tool_args = call.arguments
+                    call_id = call.call_id
+                    _LOGGER.debug(
+                        "[turn=%s] LLM tool call name=%s id=%s arguments=%r",
+                        turn_id, tool_name, call_id, tool_args,
+                    )
+
+                    if tool_name == END_CONVERSATION_TOOL_NAME:
+                        session_manager.complete_conversation(conversation_id)
+                        tool_result = {"success": True, "conversation_ended": True}
+                    elif tool_name == KEEP_LISTENING_TOOL_NAME:
+                        if self.uses_openai_live and not only_after_question:
+                            tool_result = {"error": "Follow-up tool is disabled"}
+                        else:
+                            session_manager.request_listen(conversation_id)
+                            tool_result = {"success": True, "will_listen": True}
+                    elif tool_name == PLAY_SOUND_TOOL_NAME:
+                        if not sound_responses_enabled:
+                            tool_result = {"error": "Sound responses are disabled"}
+                        elif sound_selected:
+                            tool_result = {"error": "A sound was already selected for this response"}
+                        else:
+                            pcm, tool_result = await async_sound_response(tool_args)
+                            if pcm and not (tool_worker_stopping or playback_stopped):
+                                session_manager.complete_conversation(conversation_id)
+                                sound_selected = True
+                                replacement_response_pending = False
+                                response_audio_stream.interrupt()
+                                text_response_parts.clear()
+                                label = f"[Sound: {tool_result['sound']}]"
+                                text_response_parts.append(label)
+                                if response_text_stream is not None:
+                                    response_text_stream.add_chunk(label)
+                                gemini_replied.set()
+                                first_audio.set()
+                                audio_response_chunk_count += 1
+                                audio_response_bytes += len(pcm)
+                                for offset in range(0, len(pcm), OPTIMAL_STREAM_CHUNK_SIZE):
+                                    await response_audio_stream.add_chunk(
+                                        pcm[offset : offset + OPTIMAL_STREAM_CHUNK_SIZE], 16000,
+                                    )
+                    else:
+                        tool_result = await _async_call_ha_tool(
+                            llm_api, tool_name, tool_args, _LOGGER
+                        )
+                    tool_result = _validate_tool_results(tool_result)
+                    _LOGGER.debug(
+                        "[turn=%s] LLM tool response name=%s id=%s response=%r",
+                        turn_id, tool_name, call_id, tool_result,
+                    )
+                    _LOGGER.warning(
+                        "[turn=%s] tool response prepared name=%s id=%s result_type=%s",
+                        turn_id, tool_name, call_id, type(tool_result).__name__,
+                    )
+                    function_responses.append(LiveToolResponse(tool_name, call_id, tool_result))
+
+                if tool_worker_stopping or playback_stopped or (
+                    self.uses_openai_live and not session.is_open
+                ):
+                    return
+                _LOGGER.warning(
+                    "[turn=%s] sending %d tool response(s) to the live model",
+                    turn_id, len(function_responses),
+                )
+                await session.send_tool_responses(function_responses)
+                _LOGGER.warning(
+                    "[turn=%s] sent %d tool response(s) to the live model",
+                    turn_id, len(function_responses),
+                )
+
+            async def receive_responses(
+                tool_batches: asyncio.Queue[list[LiveToolCall]] | None = None,
+            ) -> None:
                 nonlocal audio_response_bytes, audio_response_chunk_count
                 nonlocal last_response_activity
                 nonlocal sound_selected
                 nonlocal connection_closed
                 nonlocal no_speech_detected
-                replacement_response_pending = False
+                nonlocal replacement_response_pending
                 try:
                     _LOGGER.warning("[turn=%s] receive_responses started", turn_id)
                     async for response in session.receive():
@@ -1227,120 +1314,10 @@ class LiveModelSTT(SpeechToTextEntity):
 
                         if response.tool_calls:
                             last_response_activity = time.monotonic()
-                            function_calls = response.tool_calls
-                            function_responses = []
-
-                            _LOGGER.warning(
-                                "[turn=%s] tool_call count=%d",
-                                turn_id,
-                                len(function_calls),
-                            )
-
-                            for call in function_calls:
-                                if playback_stopped:
-                                    return
-                                tool_name = call.name or ""
-                                tool_args = call.arguments
-                                call_id = call.call_id
-                                _LOGGER.debug(
-                                    "[turn=%s] LLM tool call name=%s id=%s arguments=%r",
-                                    turn_id,
-                                    tool_name,
-                                    call_id,
-                                    tool_args,
-                                )
-
-                                if tool_name == END_CONVERSATION_TOOL_NAME:
-                                    session_manager.complete_conversation(
-                                        conversation_id
-                                    )
-                                    tool_result = {
-                                        "success": True,
-                                        "conversation_ended": True,
-                                    }
-                                elif tool_name == KEEP_LISTENING_TOOL_NAME:
-                                    if self.uses_openai_live and not only_after_question:
-                                        tool_result = {"error": "Follow-up tool is disabled"}
-                                    else:
-                                        session_manager.request_listen(conversation_id)
-                                        tool_result = {"success": True, "will_listen": True}
-                                elif tool_name == PLAY_SOUND_TOOL_NAME:
-                                    if not sound_responses_enabled:
-                                        tool_result = {
-                                            "error": "Sound responses are disabled"
-                                        }
-                                    elif sound_selected:
-                                        tool_result = {
-                                            "error": "A sound was already selected for this response"
-                                        }
-                                    else:
-                                        pcm, tool_result = await async_sound_response(
-                                            tool_args
-                                        )
-                                        if pcm:
-                                            session_manager.complete_conversation(
-                                                conversation_id
-                                            )
-                                            sound_selected = True
-                                            replacement_response_pending = False
-                                            response_audio_stream.interrupt()
-                                            text_response_parts.clear()
-                                            label = f"[Sound: {tool_result['sound']}]"
-                                            text_response_parts.append(label)
-                                            if response_text_stream is not None:
-                                                response_text_stream.add_chunk(label)
-                                            gemini_replied.set()
-                                            first_audio.set()
-                                            audio_response_chunk_count += 1
-                                            audio_response_bytes += len(pcm)
-                                            for offset in range(
-                                                0, len(pcm), OPTIMAL_STREAM_CHUNK_SIZE
-                                            ):
-                                                await response_audio_stream.add_chunk(
-                                                    pcm[
-                                                        offset : offset
-                                                        + OPTIMAL_STREAM_CHUNK_SIZE
-                                                    ],
-                                                    16000,
-                                                )
-                                else:
-                                    tool_result = await _async_call_ha_tool(
-                                        llm_api, tool_name, tool_args, _LOGGER
-                                    )
-                                tool_result = _validate_tool_results(tool_result)
-
-                                _LOGGER.debug(
-                                    "[turn=%s] LLM tool response name=%s id=%s response=%r",
-                                    turn_id,
-                                    tool_name,
-                                    call_id,
-                                    tool_result,
-                                )
-
-                                _LOGGER.warning(
-                                    "[turn=%s] tool response prepared name=%s id=%s result_type=%s",
-                                    turn_id,
-                                    tool_name,
-                                    call_id,
-                                    type(tool_result).__name__,
-                                )
-
-                                function_responses.append(
-                                    LiveToolResponse(tool_name, call_id, tool_result)
-                                )
-
-                            if function_responses and not playback_stopped:
-                                _LOGGER.warning(
-                                    "[turn=%s] sending %d tool response(s) to the live model",
-                                    turn_id,
-                                    len(function_responses),
-                                )
-                                await session.send_tool_responses(function_responses)
-                                _LOGGER.warning(
-                                    "[turn=%s] sent %d tool response(s) to the live model",
-                                    turn_id,
-                                    len(function_responses),
-                                )
+                            if tool_batches is not None:
+                                tool_batches.put_nowait(response.tool_calls)
+                            else:
+                                await handle_tool_calls(response.tool_calls)
 
                         last_response_activity = time.monotonic()
 
@@ -1350,6 +1327,8 @@ class LiveModelSTT(SpeechToTextEntity):
                                 response_text_stream.add_chunk(response.text)
 
                         if response.audio and not sound_selected:
+                            if self.uses_openai_live and not first_audio.is_set():
+                                _LOGGER.debug("[turn=%s] first audible PCM from GPT Live", turn_id)
                             if not gemini_replied.is_set():
                                 gemini_replied.set()
                                 if support_barge_in:
@@ -1480,9 +1459,35 @@ class LiveModelSTT(SpeechToTextEntity):
                         )
                     raise
 
+            async def receive_with_tools() -> None:
+                """Keep a single Live reader active while one worker runs tools in order."""
+                nonlocal tool_worker_stopping
+                tool_batches: asyncio.Queue[list[LiveToolCall]] = asyncio.Queue()
+
+                async def run_tools() -> None:
+                    while not tool_worker_stopping:
+                        await handle_tool_calls(await tool_batches.get())
+
+                reader = asyncio.create_task(receive_responses(tool_batches))
+                worker = asyncio.create_task(run_tools())
+                try:
+                    done, _ = await asyncio.wait(
+                        (reader, worker), return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in (reader, worker):
+                        if task in done:
+                            task.result()
+                finally:
+                    tool_worker_stopping = True
+                    reader.cancel()
+                    worker.cancel()
+                    await asyncio.gather(reader, worker, return_exceptions=True)
+
             no_speech_detected = False
             send_task = asyncio.create_task(send_audio())
-            receive_task = asyncio.create_task(receive_responses())
+            receive_task = asyncio.create_task(
+                receive_with_tools() if self.uses_openai_live else receive_responses()
+            )
             _LOGGER.warning("[turn=%s] created send and receive tasks", turn_id)
 
             async def publish_streaming_turn() -> None:

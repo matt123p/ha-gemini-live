@@ -16,9 +16,11 @@ from aiohttp import ClientTimeout, HttpVersion10, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 from homeassistant.components.assist_pipeline import PipelineEventType
 from homeassistant.components.assist_pipeline.default_pipeline import _DefaultPipelineProcessor
-from homeassistant.components import ffmpeg
+from homeassistant.components import conversation as ha_conversation, ffmpeg
+from homeassistant.components.conversation.chat_log import current_chat_log
 from homeassistant.components import tts as ha_tts
 from homeassistant.core import Context
+from homeassistant.helpers import chat_session
 import pytest
 
 from gemini_live import async_setup_entry, async_unload_entry
@@ -1093,13 +1095,14 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
 
 
 @pytest.mark.parametrize("rate", [16000, 24000, 48000], ids=["esphome-speaker", "native", "hassmic-http"])
-async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(monkeypatch, rate):
+async def test_assist_streams_progress_while_a_tool_is_pending(monkeypatch, rate):
     # Load Core's dependency-free parser without bootstrapping ESPHome.
     parser_path = Path(ha_tts.__file__).parents[1] / "esphome" / "wav_parser.py"
     spec = spec_from_file_location("esphome_wav_parser", parser_path)
     parser = module_from_spec(spec)
     spec.loader.exec_module(parser)
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATED_REPLY_GAP", 0.01)
     ws = LiveSocket(final_seconds=None)
     samples = struct.pack("<6553h", *(1000 + (index * 3571) % 6553 for index in range(6553)))
     first, rest = samples[:4600], samples[4600:]
@@ -1111,7 +1114,20 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
         for payload in (rest[401:402], rest[402:3403], rest[3403:], QUIET_PCM)
     ]
     client, _ = _client(ws)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, transcribe=False)
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, transcribe=False, llm_hass_api=["assist"],
+    )
+    tool_started = asyncio.Event()
+    release_tool = asyncio.Event()
+
+    async def turn_off(_):
+        tool_started.set()
+        await release_tool.wait()
+        return {"success": True}
+
+    call = AsyncMock(side_effect=turn_off)
+    api = SimpleNamespace(tools=[], api_prompt="", custom_serializer=None, async_call_tool=call)
+    monkeypatch.setattr("gemini_live.stt._async_load_selected_llm_apis", AsyncMock(return_value=api))
     adapter_pcm = bytearray()
     add_chunk = AudioStream.add_chunk
 
@@ -1136,6 +1152,13 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
     core_tts.token_to_stream_cleanup = core_tts.memcache_cleanup = SimpleNamespace(schedule=Mock())
     hass.data[ha_tts.DATA_TTS_MANAGER] = core_tts
     events = []
+    streaming_started = asyncio.Event()
+
+    def process_event(event):
+        events.append(event)
+        if (event.data or {}).get("tts_start_streaming"):
+            streaming_started.set()
+
     playback_options = {
         ha_tts.ATTR_PREFERRED_FORMAT: "wav",
         ha_tts.ATTR_PREFERRED_SAMPLE_RATE: rate,
@@ -1147,10 +1170,14 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
         })
     processor = _DefaultPipelineProcessor(SimpleNamespace(
         hass=hass,
-        pipeline=SimpleNamespace(tts_engine="tts.gpt_live", tts_language="en", tts_voice=None),
+        pipeline=SimpleNamespace(
+            tts_engine="tts.gpt_live", tts_language="en", tts_voice=None,
+            conversation_language="en", prefer_local_intents=False,
+        ),
         audio_settings=SimpleNamespace(needs_processor=False),
         tts_audio_output="wav" if rate == 16000 else playback_options,
-        process_event=events.append,
+        context=Context(), device_id=None, satellite_id=None,
+        process_event=process_event,
     ))
     await processor.prepare_text_to_speech()
     stream = processor.tts_stream
@@ -1161,28 +1188,44 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
     agent = GPTLiveConversationAgent(hass, entity.entry)
     agent.entity_id = "conversation.gpt_live"
     agent._fire_conversation_entry = lambda *_: None
+    processor.intent_agent = SimpleNamespace(id=agent.entity_id)
+    processor._conversation_data = SimpleNamespace()
+    processor._intent_agent_only = True
+    hass.data[chat_session.DATA_CHAT_SESSION] = {}
+    hass.data[chat_session.DATA_CHAT_SESSION_CLEANUP] = SimpleNamespace(schedule=Mock())
+
+    async def converse(hass, **kwargs):
+        return await agent._async_handle_message(
+            ha_conversation.ConversationInput(**kwargs), current_chat_log.get(),
+        )
+
+    monkeypatch.setattr(ha_conversation, "async_converse", converse)
     result = _start_voice(entity)
     try:
         await asyncio.wait_for(ws.started.wait(), 1)
+        instructions = ws.sent[0]["session"]["instructions"]
+        assert "While the work is still pending" in instructions
+        assert "Never claim success before the backend confirms it" in instructions
         if rate == 16000:
-            ws.push("session.input_transcript.delta", delta="Hello")
+            ws.push("session.input_transcript.delta", delta="Turn the lights off.")
+        ws.backend("response.created", response={"id": "lights"})
+        ws.backend("response.output_item.done", response_id="lights", item={
+            "type": "function_call", "name": "HassTurnOff", "call_id": "lights-off",
+            "arguments": "{}",
+        })
+        ws.backend("response.completed", response={"id": "lights"})
+        await asyncio.wait_for(tool_started.wait(), 1)
+        # The provider sends its preamble only once the HA tool is blocked.
         # Split PCM samples at event boundaries, including into the close drain.
-        payloads = (
-            QUIET_PCM + first[:1], first[1:1380], first[1380:-1], first[-1:],
-            repeated, repeated, pause, rest[:401],
-        )
-        for index, payload in enumerate(payloads):
-            ws.push(
-                "session.output_audio.delta", event_id=f"audio-{index}",
-                delta=base64.b64encode(payload).decode(),
-            )
+        for payload in (QUIET_PCM + first[:1], first[1:1380], first[1380:-1], first[-1:]):
+            ws.push("session.output_audio.delta", delta=base64.b64encode(payload).decode())
         speech = await asyncio.wait_for(result, 1)
         if rate != 16000:
             assert speech.text.startswith("-- gemini live --")
-        answer_task = asyncio.create_task(agent._async_handle_message(
-            SimpleNamespace(text=speech.text, language="en", conversation_id="chat"),
-            RecordingChatLog(),
+        answer_task = asyncio.create_task(processor.recognize_intent(
+            speech.text, "chat", None,
         ))
+        await asyncio.wait_for(streaming_started.wait(), 1)
 
         app = web.Application()
         view = ha_tts.TextToSpeechView(core_tts)
@@ -1202,9 +1245,19 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
             assert response.content_type in ("audio/wav", "audio/x-wav")
             prefix = await response.content.readexactly(128)
             assert prefix[:4] == b"RIFF"
+            assert prefix[44:] == PCMStreamResampler(rate).process(first, 24000)[:84]
+            assert not answer_task.done() and not ws.close_sent.is_set()
+            assert not any(event["type"] == "response.item.create" for event in ws.sent)
             async with http.get(stream.url, headers={"Connection": "close"}) as concurrent:
                 assert concurrent.status == 200
                 assert not ws.closed
+                release_tool.set()
+                async with asyncio.timeout(1):
+                    while not any(event["type"] == "response.create" for event in ws.sent):
+                        await asyncio.sleep(0)
+                ws.backend("response.completed", response={"id": "result"})
+                for payload in (repeated, repeated, pause, rest[:401]):
+                    ws.push("session.output_audio.delta", delta=base64.b64encode(payload).decode())
                 await asyncio.wait_for(ws.close_sent.wait(), 1)
                 ws.push("session.closed", reason="close_requested", usage={"seconds": 4})
                 audio, other = await asyncio.gather(response.read(), concurrent.read())
@@ -1213,9 +1266,9 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
             async with http.get(stream.url, headers={"Connection": "close"}) as replay:
                 assert replay.status == 200 and await replay.read() == audio
 
-        answer = await answer_task
-        await processor.text_to_speech(answer.response.speech["plain"]["speech"])
-        assert [event.type for event in events] == [PipelineEventType.TTS_START, PipelineEventType.TTS_END]
+        answer, _ = await answer_task
+        await processor.text_to_speech(answer)
+        assert [event.type for event in events[-2:]] == [PipelineEventType.TTS_START, PipelineEventType.TTS_END]
         tts_output = events[-1].data["tts_output"]
         assert tts_output["mime_type"] in ("audio/wav", "audio/x-wav")
         result_stream = ha_tts.async_get_stream(hass, tts_output["token"])
@@ -1238,6 +1291,7 @@ async def test_assist_tts_end_serves_requested_pcm_without_output_transcript(mon
         resampler = PCMStreamResampler(rate)
         assert pcm == resampler.process(expected, 24000) + resampler.flush()
         assert len(audio) == 44 + len(pcm)
+        call.assert_awaited_once()
     finally:
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
@@ -1260,6 +1314,99 @@ async def test_backend_tokens_without_audible_pcm_are_diagnosed(monkeypatch, cap
         assert client.meter.snapshot()["day_delegated_tokens"] == 2
         assert f"provider_pcm_bytes={len(QUIET_PCM) if quiet_audio else 0} backend_responses=1" in caplog.text
     finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        turns.clear()
+
+
+@pytest.mark.parametrize("end", ["result", "abort", "provider-close"])
+async def test_live_tool_batches_stay_serial_and_cancel_with_the_turn(monkeypatch, end):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATED_REPLY_GAP", 0.02)
+    second_batch_received = asyncio.Event()
+
+    class ToolSocket(LiveSocket):
+        async def receive(self):
+            message = await super().receive()
+            if json.loads(message.data).get("event_id") == "second-terminal":
+                second_batch_received.set()
+            return message
+
+    ws = ToolSocket(final_seconds=5)
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    first_cancelled = asyncio.Event()
+
+    async def call_tool(tool_input):
+        if tool_input.tool_args["name"] == "first":
+            first_started.set()
+            try:
+                await release_first.wait()
+            except asyncio.CancelledError:
+                first_cancelled.set()
+                raise
+        return {"success": True}
+
+    call = AsyncMock(side_effect=call_tool)
+    tool = SimpleNamespace(
+        name="HassTurnOff", description="Turn off a light",
+        parameters=SimpleNamespace(schema={}),
+    )
+    api = SimpleNamespace(tools=[tool], api_prompt="", custom_serializer=None, async_call_tool=call)
+    monkeypatch.setattr("gemini_live.stt._async_load_selected_llm_apis", AsyncMock(return_value=api))
+    result = _start_voice(entity)
+    try:
+        async with asyncio.timeout(3):
+            await ws.started.wait()
+            for name in ("first", "second"):
+                ws.backend("response.output_item.done", delegation_id=name, response_id=name, item={
+                    "type": "function_call", "name": "HassTurnOff", "call_id": name,
+                    "arguments": json.dumps({"name": name}),
+                })
+                ws.push(
+                    "response.event", event_id=f"{name}-terminal", delegation_id=name,
+                    event={"type": "response.completed", "response": {
+                        "id": name, "usage": {"total_tokens": 2},
+                    }},
+                )
+            await first_started.wait()
+            await second_batch_received.wait()
+            assert call.await_count == 1
+            if end == "result":
+                release_first.set()
+                while sum(event["type"] == "response.create" for event in ws.sent) < 2:
+                    await asyncio.sleep(0)
+                for name in ("first", "second"):
+                    ws.backend(
+                        "response.completed", delegation_id=name,
+                        response={"id": f"{name}-result", "usage": {"total_tokens": 1}},
+                    )
+                ws.push("session.input_transcript.delta", delta="Lights off.")
+                ws.push("session.output_audio.delta", delta=AUDIO)
+                assert (await result).text == "Lights off."
+            elif end == "abort":
+                result.cancel("satellite_abort")
+                with pytest.raises(asyncio.CancelledError):
+                    await result
+            else:
+                ws.push("session.closed", reason="server_closed", usage={"seconds": 5})
+                assert (await result).text is None
+
+            if end != "result":
+                await first_cancelled.wait()
+            await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+            await ws.transport_closed.wait()
+            assert [event["item"]["call_id"] for event in ws.sent if event["type"] == "response.item.create"] == (
+                ["first", "second"] if end == "result" else []
+            )
+            assert call.await_count == (2 if end == "result" else 1)
+            snapshot = client.meter.snapshot()
+            assert snapshot["day_voice_seconds"] == 5
+            assert snapshot["day_tokens"] == (6 if end == "result" else 4)
+    finally:
+        release_first.set()
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
         turns.clear()
