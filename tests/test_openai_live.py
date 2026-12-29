@@ -71,6 +71,7 @@ class LiveSocket:
     def __init__(self, *, final_seconds=4, start_error=False, acknowledge_start=True):
         self.sent = []
         self.closed = False
+        self.transport_closed = asyncio.Event()
         self.started = asyncio.Event()
         self.close_sent = asyncio.Event()
         self.frames = asyncio.Queue()
@@ -107,6 +108,7 @@ class LiveSocket:
 
     async def close(self):
         self.closed = True
+        self.transport_closed.set()
 
 
 def _client(*sockets, budget=None, **options):
@@ -756,6 +758,110 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
         second.push("session.output_audio.delta", delta=AUDIO)
         assert (await asyncio.wait_for(result, 1)).text == "Second"
     finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        turns.clear()
+
+
+@pytest.mark.parametrize(
+    "boundary", ["mid-input", "stt-abort", "settled-abort", "generating", "playing"],
+)
+async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypatch, boundary):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02 if boundary == "playing" else 10)
+    settled = boundary in ("playing", "settled-abort")
+    first = LiveSocket(final_seconds=5 if settled else None)
+    second = LiveSocket(final_seconds=7)
+    client, _ = _client(first, second)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
+    monkeypatch.setattr("gemini_live.stt.active_pipeline_context", active_pipeline_context)
+    call = AsyncMock(return_value={"success": True})
+    api = SimpleNamespace(tools=[], api_prompt="", custom_serializer=None, async_call_tool=call)
+    monkeypatch.setattr("gemini_live.stt._async_load_selected_llm_apis", AsyncMock(return_value=api))
+    context = Context(user_id="alice")
+
+    def wake(conversation_id, *, close_mic=True):
+        run = _pipeline_run(
+            conversation_id, conversation_id=conversation_id, started_at=conversation_id,
+            context=context, stt_entity_id=entity.entity_id, device_id="kitchen",
+        )
+        hass.data.update(_hass_with_pipeline_runs(run).data)
+        mic = MicStream()
+        mic.put(PCM)
+        if close_mic:
+            mic.close()
+        return asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
+
+    playback = None
+    try:
+        async with asyncio.timeout(3):
+            current = wake("old-chat", close_mic=boundary != "mid-input")
+            await first.started.wait()
+            first.push("session.input_transcript.delta", delta="Tell me about Mars.")
+            if boundary in ("mid-input", "stt-abort", "settled-abort"):
+                while not first.frames.empty():
+                    await asyncio.sleep(0)
+                current.cancel("satellite_abort")
+                with pytest.raises(asyncio.CancelledError):
+                    await current
+            else:
+                first.push("session.output_transcript.delta", delta="Mars is red.")
+                first.push("session.output_audio.delta", delta=AUDIO)
+                first.push("session.output_audio.delta", delta=AUDIO)
+                speech = await current
+                turn = turns.take_voice_turn("old-chat", speech.text)
+                playback = turn.audio.async_chunks()
+                assert await anext(playback) == PCM
+            if settled:
+                await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+                assert first.closed
+
+            next_turn = wake("new-chat")
+            await second.started.wait()
+            expected = [] if boundary == "mid-input" else [("user", "Tell me about Mars.")]
+            if boundary == "playing":
+                expected.append(("assistant", "Mars is red."))
+            assert [
+                (item["role"], item["content"][0]["text"]) for item in second.sent[0]["session"]["input"]
+            ] == expected
+
+            if not settled:
+                # The new socket got its context before the old usage arrived.
+                await first.close_sent.wait()
+                assert not first.closed
+                first.push("session.output_transcript.delta", delta=" Never played.")
+                first.backend("response.output_item.done", item={
+                    "type": "function_call", "name": "HassTurnOn", "call_id": "late",
+                    "arguments": "{}",
+                })
+                first.backend("response.completed", response={"id": "late-response"})
+
+            assert all(event["type"] != "response.item.create" for event in second.sent)
+            if playback is not None:
+                await playback.aclose()
+                playback = None
+            monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
+            second.push("session.input_transcript.delta", delta="How large is it?")
+            second.push("session.output_audio.delta", delta=AUDIO)
+            assert (await next_turn).text == "How large is it?"
+            await hass.background_tasks[-1]
+            if not settled:
+                # The older socket can settle even after the newer turn is saved.
+                assert not first.closed
+                first.push("session.closed", reason="close_requested", usage={"seconds": 5})
+            await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+            # Closing the old playback reader can cancel the producer again;
+            # the shielded socket close still settles usage independently.
+            await first.transport_closed.wait()
+            assert first.closed and second.closed
+            assert client.meter.snapshot()["day_voice_seconds"] == 12
+            call.assert_not_awaited()
+            history, _ = manager._history[voice_history_key("new-chat", "kitchen", "alice")]
+            assert [
+                (item["role"], item["content"][0]["text"]) for turn in history for item in turn
+            ] == [*expected, ("user", "How large is it?")]
+    finally:
+        if playback is not None:
+            await playback.aclose()
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
         turns.clear()

@@ -7,6 +7,7 @@ import base64
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import json
 import logging
 import struct
@@ -31,8 +32,10 @@ from .const import (
     OPENAI_LIVE_FOLLOW_UP_INSTRUCTION,
     OPENAI_LIVE_SEARCH_INSTRUCTION,
 )
-from .live import LiveConfig, LiveEvent, LiveToolCall, LiveToolResponse
-from .meter import UsageMeter
+from .live import (
+    LiveClient, LiveConfig, LiveEvent, LiveSession, LiveToolCall, LiveToolResponse,
+)
+from .meter import MeteredTurn, UsageMeter
 from .openai import _decode_arguments, _openai_parameters
 from . import runtime
 from .utils import resample_16k_to_24k
@@ -81,6 +84,12 @@ def _message(role: str, text: str) -> dict[str, Any]:
     }
 
 
+@dataclass(slots=True)
+class _ScopedTurn:
+    task: asyncio.Task
+    session: OpenAILiveSession | None = None
+
+
 class OpenAILiveSessionManager(runtime.LiveSessionManager):
     """Keep local context and finish accounting for turn-scoped sessions."""
 
@@ -92,12 +101,50 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
         self._history: OrderedDict[
             tuple[str, str, str | None], tuple[deque, asyncio.TimerHandle]
         ] = OrderedDict()
+        self._scope_turns: dict[tuple[str, str, str | None], _ScopedTurn] = {}
+
+    @asynccontextmanager
+    async def acquire(
+        self, conversation_id: str, client: LiveClient, config: LiveConfig,
+    ) -> AsyncIterator[LiveSession]:
+        """Retire an overlapping turn in the same scope before seeding a new socket."""
+        key = config.history_key
+        task = asyncio.current_task()
+        scoped = None
+        if key is not None and task is not None:
+            previous = self._scope_turns.get(key)
+            self._scope_turns[key] = scoped = _ScopedTurn(task)
+            if previous is not None and previous.task is not task:
+                # Save before opening the next socket; billing can finish in parallel.
+                if previous.session is not None:
+                    self._remember(key, previous.session)
+                    previous.session._begin_close("GPT Live turn was interrupted")
+                if not previous.task.cancelling():
+                    previous.task.cancel()
+        try:
+            async with super().acquire(conversation_id, client, config) as turn:
+                if scoped and isinstance(turn, MeteredTurn) and isinstance(turn.session, OpenAILiveSession):
+                    scoped.session = turn.session
+                yield turn
+        except asyncio.CancelledError:
+            if key is not None and scoped is not None and scoped.session is not None:
+                self._remember(key, scoped.session)
+            raise
+        finally:
+            if key is not None and scoped is not None and self._scope_turns.get(key) is scoped:
+                self._scope_turns.pop(key)
 
     def _remember(self, key: tuple[str, str, str | None], session: OpenAILiveSession) -> None:
-        if not self._expiry:
+        if self._unloaded or not self._expiry or session._history_finalized:
+            return
+        session._history_finalized = True
+        if not session.completed and (session._input_ended_at is None or session._close_reason):
             return
         turn = []
-        for role, parts in (("user", session.user_text), ("assistant", session.assistant_text)):
+        # An interrupted reply may not have been heard, so keep only the user's input.
+        for role, parts in (
+            ("user", session.user_text), ("assistant", session.assistant_text if session.completed else ()),
+        ):
             text = "".join(parts).strip()
             if text:
                 # Bound bytes as well as messages to stay under the 8,192-token seed limit.
@@ -179,7 +226,7 @@ class OpenAILiveClient:
             try:
                 await asyncio.shield(close_task)
             finally:
-                if session.completed and config.history_key and not manager._unloaded:
+                if session.completed and config.history_key:
                     manager._remember(config.history_key, session)
 
 
@@ -228,6 +275,7 @@ class OpenAILiveSession:
         self._text_parts: list[str] = []
         self._text_result: str | None = None
         self.completed = False
+        self._history_finalized = False
         self.user_text: list[str] = []
         self.assistant_text: list[str] = []
 
