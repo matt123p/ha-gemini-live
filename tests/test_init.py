@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from homeassistant.helpers.device_registry import DeviceInfo
 
 from custom_components.gemini_live import async_setup_entry, conversation, stt, tts
 from custom_components.gemini_live.const import CONF_SUPPORT_BARGE_IN, DOMAIN
@@ -22,10 +23,12 @@ async def test_voice_entity_names_and_registry_identity(provider):
         data={"provider": provider, "model": "old"},
         options={"model": "selected"},
     )
-    device = entry_device_info(entry)
-    assert device["identifiers"] == {(DOMAIN, "kitchen")}
-    assert device["name"] == entry.title
-    assert device["model"] == "selected"
+    device = {
+        "identifiers": {(DOMAIN, "kitchen")},
+        "name": entry.title,
+        "model": "selected",
+    }
+    assert entry_device_info(entry) == DeviceInfo(**device)
     for platform, suffix in (
         (stt, "stt"),
         (tts, "tts"),
@@ -37,7 +40,9 @@ async def test_voice_entity_names_and_registry_identity(provider):
         assert entity.has_entity_name
         assert entity.translation_key == f"live_{suffix}"
         assert entity.unique_id == f"kitchen_{suffix}"
-        assert entity.device_info == {**device, "manufacturer": entity.integration_name}
+        assert entity.device_info == DeviceInfo(
+            **device, manufacturer=entity.integration_name
+        )
 
 
 def test_voice_entity_translations():

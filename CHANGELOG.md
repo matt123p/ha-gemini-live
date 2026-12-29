@@ -21,6 +21,11 @@ testing it on speakers.
 
 ### Voice entities
 
+- Fixed silent replies when Home Assistant cannot find a translated
+  text-to-speech name. All providers now fall back to “Text to speech”
+  so Home Assistant can start playback.
+- Moved Gemini voice discovery off Home Assistant’s event loop and fixed a
+  warning about how the integration registers the device manufacturer.
 - Grouped speech-to-text, text-to-speech and conversation entities with
   their entry’s usage sensors. They now have translated names and retain
   their existing unique IDs. Thanks to

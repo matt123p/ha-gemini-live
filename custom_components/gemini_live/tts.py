@@ -20,6 +20,7 @@ from homeassistant.components.tts.entity import TTSAudioRequest, TTSAudioRespons
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .compat import supports_tts_interruption
@@ -103,8 +104,14 @@ class GeminiLiveTTS(TextToSpeechEntity):
     """
 
     _attr_should_poll = False
-    _attr_has_entity_name = True
-    _attr_translation_key = "live_tts"
+    # Core refuses to stream from an unnamed engine. A description supplies a
+    # fallback only when the platform has no translation for this entity.
+    entity_description = EntityDescription(
+        key="live_tts",
+        has_entity_name=True,
+        translation_key="live_tts",
+        name="Text to speech",
+    )
     integration_domain = DOMAIN
     integration_name = "Gemini Live"
     turn_store_key = GEMINI_TURN_STORE_KEY

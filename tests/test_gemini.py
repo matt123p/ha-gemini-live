@@ -2,8 +2,9 @@
 
 import asyncio
 import sys
+from threading import get_ident
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from google.genai import types
@@ -302,29 +303,48 @@ def test_gemini_speech_locale_is_optional_and_gated_by_model():
 
 
 async def test_gemini_voice_catalog_fetches_all_prebuilt_pages(monkeypatch):
-    client = SimpleNamespace(aio=AsyncMock(), close=lambda: None)
+    loop_thread = get_ident()
+    client = MagicMock()
     voice = SimpleNamespace(
         id="en-gb-storyteller-4", display_name="Storyteller", language_code="en-GB"
     )
-    voice_list = AsyncMock(
-        side_effect=[
-            SimpleNamespace(voices=[], next_page_token="next"),
-            SimpleNamespace(voices=[voice], next_page_token=None),
-        ]
-    )
-    client.aio.__aenter__.return_value = SimpleNamespace(
-        voices=SimpleNamespace(list=voice_list)
-    )
+
+    def list_voices(*, type_, page_size, page_token, timeout):
+        assert get_ident() != loop_thread
+        assert type_ == ["prebuilt"]
+        assert page_size == 1000
+        assert 0 < timeout <= 15
+        if page_token is None:
+            return SimpleNamespace(voices=[], next_page_token="next")
+        assert page_token == "next"
+        return SimpleNamespace(voices=[voice], next_page_token=None)
+
+    client.__enter__.return_value.voices.list.side_effect = list_voices
     monkeypatch.setattr("google.genai.Client", lambda **kwargs: client)
-    hass = SimpleNamespace(async_add_executor_job=AsyncMock(side_effect=lambda job: job()))
+    hass = SimpleNamespace(async_add_executor_job=asyncio.to_thread)
 
     assert await async_list_gemini_voices(hass, "key") == [
         GeminiVoice("en-gb-storyteller-4", "Storyteller", "en-GB")
     ]
-    assert voice_list.await_args_list == [
-        call(type_=["prebuilt"], page_size=1000, page_token=None),
-        call(type_=["prebuilt"], page_size=1000, page_token="next"),
-    ]
+    client.__exit__.assert_called_once_with(None, None, None)
+
+
+async def test_voice_catalog_timeout_stops_pagination_and_closes_client(monkeypatch):
+    client = MagicMock()
+    voice_list = client.__enter__.return_value.voices.list
+    voice_list.return_value = SimpleNamespace(voices=[], next_page_token="next")
+    monkeypatch.setattr("google.genai.Client", lambda **kwargs: client)
+    times = iter([0, 2, 16])
+    monkeypatch.setattr("gemini_live.gemini.monotonic", lambda: next(times))
+    hass = SimpleNamespace(async_add_executor_job=asyncio.to_thread)
+
+    with pytest.raises(TimeoutError):
+        await async_list_gemini_voices(hass, "key")
+
+    voice_list.assert_called_once_with(
+        type_=["prebuilt"], page_size=1000, page_token=None, timeout=13
+    )
+    client.__exit__.assert_called_once()
 
 
 def test_gemini_config_search_grounding_combines_with_function_tools():

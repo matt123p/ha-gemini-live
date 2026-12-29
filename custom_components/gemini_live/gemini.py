@@ -8,6 +8,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from .const import (
@@ -100,33 +101,44 @@ class GeminiVoice:
         )
 
 
+_VOICE_CATALOG_TIMEOUT = 15
+
+
 async def async_list_gemini_voices(hass: Any, api_key: str) -> list[GeminiVoice]:
+    """Keep the SDK's lazy imports during voice discovery off the HA loop."""
+    async with asyncio.timeout(_VOICE_CATALOG_TIMEOUT):
+        return await hass.async_add_executor_job(_list_gemini_voices, api_key)
+
+
+def _list_gemini_voices(api_key: str) -> list[GeminiVoice]:
     """Fetch all pages of prebuilt voices with the configured Gemini key."""
     from google import genai  # noqa: PLC0415
 
-    client = await hass.async_add_executor_job(
-        lambda: genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-    )
+    deadline = monotonic() + _VOICE_CATALOG_TIMEOUT
     voices: dict[str, GeminiVoice] = {}
     page_token = None
-    try:
-        async with client.aio as api, asyncio.timeout(15):
-            while True:
-                page = await api.voices.list(
-                    type_=["prebuilt"], page_size=1000, page_token=page_token
-                )
-                for voice in page.voices or []:
-                    if voice.id:
-                        voices[voice.id] = GeminiVoice(
-                            voice.id,
-                            voice.display_name or voice.id,
-                            voice.language_code or "",
-                        )
-                page_token = page.next_page_token
-                if not page_token:
-                    break
-    finally:
-        await hass.async_add_executor_job(client.close)
+    with genai.Client(api_key=api_key, http_options={"api_version": "v1beta"}) as client:
+        while True:
+            # Cancelling the executor future cannot stop a blocking HTTP call.
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            page = client.voices.list(
+                type_=["prebuilt"],
+                page_size=1000,
+                page_token=page_token,
+                timeout=remaining,
+            )
+            for voice in page.voices or []:
+                if voice.id:
+                    voices[voice.id] = GeminiVoice(
+                        voice.id,
+                        voice.display_name or voice.id,
+                        voice.language_code or "",
+                    )
+            page_token = page.next_page_token
+            if not page_token:
+                break
     return sorted(voices.values(), key=lambda voice: (voice.name.casefold(), voice.id))
 
 

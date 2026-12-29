@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import wave
 
 import pytest
+from homeassistant.components.tts import ATTR_PREFERRED_FORMAT, SpeechManager
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.gemini_live.const import (
@@ -73,6 +74,38 @@ def _make_tts(*, barge_in: bool, audio: AudioStream) -> GeminiLiveTTS:
         data={DOMAIN: {entry.entry_id: {GEMINI_TURN_STORE_KEY: _TurnStore(audio)}}}
     )
     return entity
+
+
+@pytest.mark.parametrize("translation", [None, "文字转语音"])
+async def test_core_can_stream_with_or_without_a_translated_name(translation):
+    """Exercise Core's engine name check before it requests the audio."""
+    audio = AudioStream()
+    await audio.add_chunk(b"\x01\x00" * 10)
+    audio.finish()
+    entity = _make_tts(barge_in=False, audio=audio)
+    entity.platform_data = SimpleNamespace(
+        domain="tts",
+        platform_name=DOMAIN,
+        component_translations={},
+        platform_translations=(
+            {f"component.{DOMAIN}.entity.tts.live_tts.name": translation}
+            if translation
+            else {}
+        ),
+    )
+    entity.async_write_ha_state = Mock()
+    chunks = [
+        chunk
+        async for chunk in SpeechManager._async_generate_tts_audio(
+            SimpleNamespace(hass=entity.hass),
+            entity,
+            _message_gen(),
+            "en",
+            {ATTR_PREFERRED_FORMAT: "wav"},
+        )
+    ]
+    assert entity.name == (translation or "Text to speech")
+    assert chunks == [streaming_wav_header(24000), b"\x01\x00" * 10]
 
 
 @pytest.mark.asyncio
