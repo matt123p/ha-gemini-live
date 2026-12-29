@@ -318,6 +318,24 @@ Add this repository as a custom repository in HACS:
 
 [![Open your Home Assistant instance and open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=matt123p&repository=ha-gemini-live&category=integration)
 
+### Stable and nightly beta updates
+
+Stable releases are the default. To test changes before the next release,
+open Gemini Live in the Home Assistant Marketplace and select **Include
+pre-releases** from the repository menu. In HACS, enable the repository’s
+disabled **Pre-release** switch entity and turn it on. Restart Home Assistant
+after installing an update.
+
+The [nightly workflow](https://github.com/matt123p/ha-gemini-live/actions/workflows/nightly-beta.yml)
+checks `main` at 02:17 UTC. It publishes a beta only when the integration has
+changed and the tests and validation pass. Updates may take time to appear.
+Each [beta release](https://github.com/matt123p/ha-gemini-live/releases)
+lists the changes since the previous build and links to its source commit.
+
+To return to stable, turn off pre-releases. Wait for the next stable release
+or use the version picker to install the latest stable version immediately.
+Back up Home Assistant before testing or rolling back a beta.
+
 ### Manual
 
 1. Download the latest release from GitHub.
@@ -624,6 +642,24 @@ then inspect **Settings > System > Logs**. Disable the option afterward.
 4. Restart Home Assistant.
 
 ## Development
+
+### Publishing
+
+For an early build, run **Actions → Nightly beta → Run workflow** on `main`.
+Select **Preview** to test a candidate without publishing, even when there
+are no new integration changes. Documentation-only changes do not trigger
+a release.
+
+Keep `manifest.json` on `main` at the latest stable version. For example,
+after `v1.0.15`, the first beta is `v1.0.16b1`. Only the beta tag contains
+the version change. The workflow never pushes to `main`.
+
+To release stable, update the manifest and changelog on `main`, tag that
+commit with the matching `vX.Y.Z` version and publish a regular GitHub
+release marked as latest. Beta numbering restarts at `b1` for the next
+patch. The workflow stops if the latest stable release and manifest disagree.
+
+### Brand icon
 
 Regenerate the brand icon with:
 
