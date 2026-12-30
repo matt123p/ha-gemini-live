@@ -2,15 +2,19 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from homeassistant.const import CONF_LLM_HASS_API
+from homeassistant.helpers import llm
 
 from gemini_live.config_flow import _provider_schema
 from gemini_live.const import (
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_RESPONSE_TIMEOUT,
+    CONF_SEARCH_GROUNDING,
+    CONF_SYSTEM_INSTRUCTION,
     PROVIDER_ELEVENLABS,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
@@ -18,6 +22,7 @@ from gemini_live.const import (
     PROVIDER_QWEN,
 )
 from gemini_live.conversation import (
+    GPTLiveConversationAgent,
     GPTRealtimeConversationAgent,
     GeminiLiveConversationAgent,
 )
@@ -89,6 +94,41 @@ def _calls(*names):
     return [LiveToolCall(name, str(index), {}) for index, name in enumerate(names)]
 
 
+@pytest.mark.parametrize("agent_class", [GeminiLiveConversationAgent, GPTLiveConversationAgent])
+async def test_typed_api_assembly_keeps_default_selection_and_clean_fallback(monkeypatch, agent_class):
+    api = SimpleNamespace(
+        api_prompt="Loaded API prompt",
+        tools=[SimpleNamespace(name="fixture_tool", description="Tool", parameters=None)],
+        custom_serializer=None,
+    )
+    load = AsyncMock(return_value=api)
+    monkeypatch.setattr("gemini_live.conversation._async_load_selected_llm_apis", load)
+    entry = SimpleNamespace(
+        entry_id="test", options={},
+        data={CONF_SYSTEM_INSTRUCTION: "Custom instruction", CONF_SEARCH_GROUNDING: True},
+    )
+    context = object()
+    agent = agent_class(FakeHass(), entry)
+    loaded, tools, prompt = await agent._async_get_llm_api(context)
+    load.assert_awaited_once_with(agent.hass, [llm.LLM_API_ASSIST], context)
+    assert loaded is api
+    assert "fixture_tool" in [tool.name for tool in tools]
+    assert "Loaded API prompt" in prompt
+    assert ("Custom instruction" in prompt) is (agent_class is GeminiLiveConversationAgent)
+
+    entry.options[CONF_LLM_HASS_API] = []
+    without_api = await agent._async_get_llm_api(context)
+    assert load.await_count == 1
+    if agent_class is GeminiLiveConversationAgent:
+        assert "Google Search" in prompt and "Google Search" in without_api[2]
+    del entry.options[CONF_LLM_HASS_API]
+    monkeypatch.setattr(
+        "gemini_live.conversation._format_tools_for_live",
+        Mock(side_effect=ValueError("API tool assembly failed")),
+    )
+    assert await agent._async_get_llm_api(context) == without_api
+
+
 @pytest.mark.parametrize("entity_class,agent_class", PROVIDERS)
 @pytest.mark.parametrize("transcribe", [False, True])
 @pytest.mark.parametrize(
@@ -101,15 +141,15 @@ def _calls(*names):
     ],
 )
 async def test_voice_follow_up_handoff(
-    entity_class, agent_class, transcribe, enabled, names, expected
+    entity_class, agent_class, transcribe, enabled, names, expected, monkeypatch
 ):
     await _voice_handoff(
-        entity_class, agent_class, transcribe, enabled, names, expected
+        entity_class, agent_class, transcribe, enabled, names, expected, monkeypatch
     )
 
 
 async def _voice_handoff(
-    entity_class, agent_class, transcribe, enabled, names, expected, *, late=False
+    entity_class, agent_class, transcribe, enabled, names, expected, monkeypatch, *, late=False
 ):
     hass = FakeHass()
     entity, manager, turns = _make_entity(
@@ -120,6 +160,13 @@ async def _voice_handoff(
     manager.request_listen(CONVERSATION_ID)
     session = FollowUpReply(_calls(*names), late=late)
     client = ScriptedClient(session)
+    playback = []
+    monkeypatch.setattr("gemini_live.conversation.tts.async_get_stream", lambda *_: (
+        SimpleNamespace(engine="tts.live", async_set_message_stream=playback.append)
+    ))
+    monkeypatch.setattr("gemini_live.conversation.tts.get_engine_instance", lambda *_: (
+        SimpleNamespace(unique_id=f"{entity.entry.entry_id}_tts")
+    ))
     _bind_client(entity, client)
     mic = MicStream()
     mic.put(MIC_CHUNK)
@@ -139,6 +186,7 @@ async def _voice_handoff(
             result_future,
             CONVERSATION_ID,
             None,
+            tts_token="run-tts",
         )
     )
     try:
@@ -155,7 +203,9 @@ async def _voice_handoff(
                         # Assist can start playing before the model finishes.
                         key = delta["content"]
                         assert len(key) > 60 and "Which lamp?" not in key
-                        audio = turns.take_streaming_audio(key)
+                        message = await anext(playback[0])
+                        await playback[0].aclose()
+                        audio = turns.take_audio(message)
                         assert audio is not None
                         chunks = audio.async_chunks()
                         assert await anext(chunks) == AUDIO_A
@@ -190,7 +240,7 @@ async def _voice_handoff(
     "names,expected",
     [(("keep_listening",), True), (("keep_listening", "end_conversation"), False)],
 )
-async def test_tool_during_playback_counts_before_returning_decision(names, expected):
+async def test_tool_during_playback_counts_before_returning_decision(names, expected, monkeypatch):
     await _voice_handoff(
         GeminiLiveSTT,
         GeminiLiveConversationAgent,
@@ -198,6 +248,7 @@ async def test_tool_during_playback_counts_before_returning_decision(names, expe
         True,
         names,
         expected,
+        monkeypatch,
         late=True,
     )
 

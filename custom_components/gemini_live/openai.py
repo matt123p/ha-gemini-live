@@ -24,7 +24,7 @@ class OpenAIRealtimeError(Exception):
 
 
 def _openai_parameters(schema: dict[str, Any]) -> dict[str, Any]:
-    """Return a function parameter schema accepted by OpenAI Realtime.
+    """Return a function parameter schema accepted by OpenAI.
 
     Home Assistant can generate a union of object schemas for an Assist tool.
     OpenAI rejects schema combinators at the root of function parameters, so

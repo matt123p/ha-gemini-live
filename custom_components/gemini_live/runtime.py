@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import logging
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -33,6 +34,7 @@ AUDIO_STREAM_MAX_BUFFER_BYTES = 6400
 # close handshake. A follow-up turn of the same conversation waits for that
 # close, so it must be bounded or the next question hangs indefinitely.
 SESSION_CLOSE_TIMEOUT = 3.0
+TURN_SCOPED_SESSION_TIMEOUT = 120.0
 
 
 @dataclass(slots=True)
@@ -46,6 +48,8 @@ class PipelineTurn:
     assistant_text_stream: TextStream | None = None
     complete_conversation: bool = False
     speech_profile: SpeechProfile | None = None
+    tts_token: str | None = None
+    on_cancel: Callable[[asyncio.CancelledError], None] | None = None
 
 
 class AudioStream:
@@ -64,6 +68,7 @@ class AudioStream:
         on_cancel: Callable[[], None] | None = None,
         max_buffer_bytes: int = AUDIO_STREAM_MAX_BUFFER_BYTES,
         pause_before_consumer: bool = True,
+        estimate_playout: bool = False,
     ) -> None:
         """Initialize an audio stream."""
         self._queue: asyncio.Queue[tuple[bytes, int | None] | None] = asyncio.Queue()
@@ -72,6 +77,8 @@ class AudioStream:
         self._on_cancel = on_cancel
         self._max_buffer_bytes = max(1, max_buffer_bytes)
         self._buffered_bytes = 0
+        self._estimate_playout = estimate_playout
+        self._estimated_end = 0.0
         # With a streamed transcript, Home Assistant only starts the TTS stage
         # (the consumer) once enough text has arrived. Pausing the producer
         # before then would stop that text from ever arriving, so such streams
@@ -110,14 +117,14 @@ class AudioStream:
             self._queue.put_nowait(None)
             self._can_produce.set()
 
-    def interrupt(self) -> None:
+    def interrupt(self, *, discard_finished: bool = False) -> None:
         """Discard queued audio without ending the stream.
 
         Removes PCM that Home Assistant has not consumed yet so a replacement
-        response can follow in the same stream. Unlike finish() this keeps the
-        stream open and does not trigger the cancellation callback.
+        response can follow in the same stream. It doesn't change whether the
+        stream is finished or trigger the cancellation callback.
         """
-        if self._finished:
+        if self._finished and not discard_finished:
             return
 
         self.sample_rate = None
@@ -135,6 +142,8 @@ class AudioStream:
                 discarded_chunks += 1
                 discarded_bytes += len(chunk[0])
         self._buffered_bytes = 0
+        if self._finished:
+            self._queue.put_nowait(None)
         self._can_produce.set()
         if discarded_chunks:
             _LOGGER.debug(
@@ -152,6 +161,12 @@ class AudioStream:
 
         return unsubscribe
 
+    def estimated_playout_end(self) -> float:
+        """Estimate playout from native PCM delivered to or queued for HA."""
+        if self._buffered_bytes and self.sample_rate:
+            return max(monotonic(), self._estimated_end) + self._buffered_bytes / (2 * self.sample_rate)
+        return self._estimated_end
+
     async def async_chunks(self, output_rate: int | None = None) -> AsyncGenerator[bytes]:
         """Convert native PCM only once the consumer knows its playback rate."""
         converter = PCMStreamResampler(output_rate) if output_rate else None
@@ -162,6 +177,8 @@ class AudioStream:
             while (item := await self._queue.get()) is not None:
                 chunk, rate = item
                 self._buffered_bytes -= len(chunk)
+                if self._estimate_playout and rate:
+                    self._estimated_end = max(monotonic(), self._estimated_end) + len(chunk) / (2 * rate)
                 if self._buffered_bytes < self._max_buffer_bytes:
                     self._can_produce.set()
                 if converter:
@@ -218,7 +235,7 @@ HANDOFF_TIMEOUT = 120.0
 class _Handoff:
     """One unclaimed pipeline result, identified by instance even for repeated text."""
 
-    key: PipelineTurn | str | TextStream
+    key: PipelineTurn | str
     audio: bytes | AudioStream
 
 
@@ -289,25 +306,6 @@ class TurnStore:
                 return item.audio
         return None
 
-    def add_streaming_audio(self, text: TextStream, audio: AudioStream) -> None:
-        """Store audio waiting for Home Assistant's streaming TTS input."""
-        self._add(_Handoff(text, audio))
-
-    def take_streaming_audio(self, initial_text: str) -> AudioStream | None:
-        """Take streaming audio whose transcript matches the TTS input."""
-        for item in self._pending:
-            if not isinstance(item.key, TextStream):
-                continue
-            transcript = item.key.text
-            if transcript and (
-                transcript.startswith(initial_text)
-                or initial_text.startswith(transcript)
-            ):
-                self._take(item)
-                assert isinstance(item.audio, AudioStream)
-                return item.audio
-        return None
-
 
 @dataclass(slots=True)
 class _LiveConnection:
@@ -323,10 +321,14 @@ class _LiveConnection:
 class LiveSessionManager:
     """Own one live-model connection per Home Assistant conversation."""
 
-    def __init__(self, meter: UsageMeter | None = None) -> None:
+    def __init__(
+        self, meter: UsageMeter | None = None, *, close_after_turn: bool = False
+    ) -> None:
         """Initialize the manager."""
         self.meter = meter
+        self.close_after_turn = close_after_turn
         self._connections: dict[str, _LiveConnection] = {}
+        self._closed_turn_profiles: dict[str, tuple[float, SpeechProfile]] = {}
         self._completed_conversations: set[str] = set()
         self._sessions_to_retire: set[str] = set()
         self._listen_requested: set[str] = set()
@@ -348,7 +350,7 @@ class LiveSessionManager:
         signature = self._config_signature(config)
         conversation_lock = self._lock_for(conversation_id)
         async with conversation_lock:
-            if self.meter:
+            if self.meter and not self.meter.duration_billed:
                 try:
                     self.meter.check()
                 except BudgetExceeded:
@@ -372,7 +374,7 @@ class LiveSessionManager:
                     config_signature=signature,
                 )
                 self._connections[conversation_id] = connection
-                if self.meter:
+                if self.meter and not self.meter.duration_billed:
                     self.meter.add(connections=1)
                 _LOGGER.info(
                     "Opened live-model session for conversation %s with config %s",
@@ -386,7 +388,12 @@ class LiveSessionManager:
                 self._active_turn_tasks[conversation_id] = current_task
             turn = MeteredTurn(connection.session, self.meter) if self.meter else None
             try:
-                yield turn or connection.session
+                # Bound the paid session even if activity keeps resetting
+                # the inactivity timeout or a local tool never returns.
+                async with asyncio.timeout(
+                    TURN_SCOPED_SESSION_TIMEOUT if self.close_after_turn else None
+                ):
+                    yield turn or connection.session
             except BudgetExceeded:
                 self.complete_conversation(conversation_id)
                 raise
@@ -394,7 +401,7 @@ class LiveSessionManager:
                 # Barge-in listeners outlive the model's response. Stopping
                 # that idle listener for the next pipeline must preserve the
                 # session and its conversation history.
-                if not connection.turn_complete:
+                if not self.close_after_turn and not connection.turn_complete:
                     await self._async_close(conversation_id, connection)
                 raise
             except Exception:
@@ -406,7 +413,8 @@ class LiveSessionManager:
                 if self._active_turn_tasks.get(conversation_id) is current_task:
                     self._active_turn_tasks.pop(conversation_id, None)
                 if (
-                    conversation_id in self._completed_conversations
+                    self.close_after_turn
+                    or conversation_id in self._completed_conversations
                     or conversation_id in self._sessions_to_retire
                 ):
                     await self._async_close(conversation_id, connection)
@@ -414,10 +422,16 @@ class LiveSessionManager:
 
     async def async_close_all(self) -> None:
         """Close every open Live connection."""
+        if self.close_after_turn:
+            await asyncio.gather(*(
+                self._async_cancel_active_turn(conversation_id)
+                for conversation_id in tuple(self._active_turn_tasks)
+            ))
         for conversation_id, connection in list(self._connections.items()):
             await self._async_close(conversation_id, connection)
         self._completed_conversations.clear()
         self._sessions_to_retire.clear()
+        self._closed_turn_profiles.clear()
 
     def complete_conversation(self, conversation_id: str) -> None:
         """Mark a conversation complete and retire its session after the turn."""
@@ -428,15 +442,29 @@ class LiveSessionManager:
         self, conversation_id: str, profile: SpeechProfile | None
     ) -> None:
         """Arm only the next requested follow-up on this live connection."""
-        if connection := self._connections.get(conversation_id):
+        if self.close_after_turn:
+            self._closed_turn_profiles.pop(conversation_id, None)
+            if profile:
+                if len(self._closed_turn_profiles) == TURN_STORE_LIMIT:
+                    self._closed_turn_profiles.pop(next(iter(self._closed_turn_profiles)))
+                self._closed_turn_profiles[conversation_id] = (
+                    monotonic() + HANDOFF_TIMEOUT, profile
+                )
+        elif connection := self._connections.get(conversation_id):
             connection.follow_up_profile = profile
 
     def follow_up_profile(
         self, conversation_id: str, device_id: str | None
     ) -> SpeechProfile | None:
         """Do not transfer microphone calibration between devices."""
-        connection = self._connections.get(conversation_id)
-        profile = connection.follow_up_profile if connection else None
+        if self.close_after_turn:
+            expires, profile = self._closed_turn_profiles.get(conversation_id, (0, None))
+            if monotonic() >= expires:
+                self._closed_turn_profiles.pop(conversation_id, None)
+                return None
+        else:
+            connection = self._connections.get(conversation_id)
+            profile = connection.follow_up_profile if connection else None
         return profile if profile and profile.device_id == device_id else None
 
     def retire_session(self, conversation_id: str) -> None:
@@ -548,6 +576,7 @@ class LiveSessionManager:
             self._completed_conversations.discard(conversation_id)
             self._sessions_to_retire.discard(conversation_id)
             self._listen_requested.discard(conversation_id)
+            self._closed_turn_profiles.pop(conversation_id, None)
 
     def _lock_for(self, conversation_id: str) -> asyncio.Lock:
         """Return the serialization lock for a conversation."""
@@ -611,11 +640,51 @@ def new_conversation_id() -> str:
     return uuid4().hex
 
 
+def _pipeline_runs(hass: HomeAssistant):
+    """Yield the active Assist runs and their debug events."""
+    from homeassistant.components.assist_pipeline.pipeline import KEY_ASSIST_PIPELINE  # noqa: PLC0415
+
+    if pipeline_data := hass.data.get(KEY_ASSIST_PIPELINE):
+        for runs in pipeline_data.pipeline_runs._pipeline_runs.values():
+            for run in runs.values():
+                if debug := pipeline_data.pipeline_debug.get(run.pipeline.id, {}).get(run.id):
+                    yield run, debug.events
+
+
+def active_intent_tts_token(
+    hass: HomeAssistant, context: Context | None, conversation_id: str
+) -> str | None:
+    """Find a typed Assist turn's TTS stream; unrelated chat has no stream."""
+    from homeassistant.components.assist_pipeline import PipelineEventType  # noqa: PLC0415
+
+    if context is None:
+        return None
+    tokens = []
+    try:
+        for run, events in _pipeline_runs(hass):
+            if run.context is not context:
+                continue
+            token = None
+            active = False
+            for event in events:
+                if event.type == PipelineEventType.RUN_START and event.data:
+                    token = (event.data.get("tts_output") or {}).get("token")
+                elif event.type == PipelineEventType.INTENT_START and event.data:
+                    active = event.data.get("conversation_id") == conversation_id
+                elif event.type in (PipelineEventType.INTENT_END, PipelineEventType.ERROR, PipelineEventType.RUN_END):
+                    active = False
+            if token and active:
+                tokens.append(token)
+    except AttributeError:
+        return None
+    return tokens[0] if len(tokens) == 1 else None
+
+
 def active_pipeline_context(
     hass: HomeAssistant,
     stt_entity_id: str,
-) -> tuple[str, str | None, Context | None]:
-    """Resolve conversation, device, and command context for the active STT run.
+) -> tuple[str, str | None, Context | None, str | None, str | None]:
+    """Resolve the STT run's conversation, device, context, TTS token and satellite.
 
     Home Assistant keeps these on PipelineRun but does not currently pass them
     through SpeechMetadata. The device ID is the same one Home Assistant
@@ -629,57 +698,45 @@ def active_pipeline_context(
     older run is still active.
     """
     try:
-        from homeassistant.components.assist_pipeline.pipeline import (  # noqa: PLC0415
-            KEY_ASSIST_PIPELINE,
-            PipelineEventType,
-        )
+        from homeassistant.components.assist_pipeline import PipelineEventType  # noqa: PLC0415
 
-        pipeline_data = hass.data[KEY_ASSIST_PIPELINE]
-        candidates: list[tuple[str, str, str | None, Context | None]] = []
-        for runs in pipeline_data.pipeline_runs._pipeline_runs.values():
-            for run in runs.values():
-                debug = pipeline_data.pipeline_debug.get(run.pipeline.id, {}).get(
-                    run.id
-                )
-                if debug is None:
-                    continue
-                conversation_id: str | None = None
-                device_id = getattr(run, "_device_id", None)
-                stt_started: str | None = None
-                stt_ended = False
-                for event in debug.events:
-                    if event.type == PipelineEventType.RUN_START and event.data:
-                        conversation_id = event.data.get("conversation_id")
-                    elif event.type == PipelineEventType.STT_START:
-                        stt_started = (
-                            event.timestamp
-                            if event.data and event.data.get("engine") == stt_entity_id
-                            else None
-                        )
-                        stt_ended = False
-                    elif event.type in (
-                        PipelineEventType.STT_END,
-                        PipelineEventType.RUN_END,
-                        PipelineEventType.ERROR,
-                    ):
-                        stt_ended = True
-                if conversation_id and stt_started and not stt_ended:
-                    candidates.append(
-                        (
-                            stt_started,
-                            conversation_id,
-                            device_id,
-                            getattr(run, "context", None),
-                        )
+        candidates: list[tuple[str, str, str | None, Context | None, str | None, str | None]] = []
+        for run, events in _pipeline_runs(hass):
+            conversation_id: str | None = None
+            tts_token: str | None = None
+            device_id = getattr(run, "_device_id", None)
+            stt_started: str | None = None
+            stt_ended = False
+            for event in events:
+                if event.type == PipelineEventType.RUN_START and event.data:
+                    conversation_id = event.data.get("conversation_id")
+                    tts_token = (event.data.get("tts_output") or {}).get("token")
+                elif event.type == PipelineEventType.STT_START:
+                    stt_started = (
+                        event.timestamp
+                        if event.data and event.data.get("engine") == stt_entity_id
+                        else None
                     )
+                    stt_ended = False
+                elif event.type in (
+                    PipelineEventType.STT_END,
+                    PipelineEventType.RUN_END,
+                    PipelineEventType.ERROR,
+                ):
+                    stt_ended = True
+            if conversation_id and stt_started and not stt_ended:
+                candidates.append(
+                    (stt_started, conversation_id, device_id, getattr(run, "context", None),
+                     tts_token, getattr(run, "satellite_id", None))
+                )
         if candidates:
-            _, conversation_id, device_id, pipeline_context = max(
+            _, conversation_id, device_id, pipeline_context, tts_token, satellite_id = max(
                 candidates,
                 key=lambda candidate: candidate[0],
             )
             if not isinstance(pipeline_context, Context):
                 pipeline_context = None
-            return conversation_id, device_id, pipeline_context
+            return conversation_id, device_id, pipeline_context, tts_token, satellite_id
     except Exception:  # noqa: BLE001
         _LOGGER.debug(
             "Could not resolve active pipeline conversation ID",
@@ -692,4 +749,4 @@ def active_pipeline_context(
         "using temporary conversation %s",
         conversation_id,
     )
-    return conversation_id, None, None
+    return conversation_id, None, None, None, None

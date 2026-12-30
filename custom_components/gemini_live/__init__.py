@@ -20,6 +20,7 @@ from .const import (
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
     PROVIDER_ELEVENLABS,
+    PROVIDER_OPENAI_LIVE,
 )
 from .elevenlabs import (
     ElevenLabsAgentsError,
@@ -29,6 +30,7 @@ from .elevenlabs import (
     async_update_agent,
 )
 from .meter import UsageMeter, usage_store
+from .openai_live import OpenAILiveSessionManager
 from .runtime import LiveSessionManager, TurnStore
 from .utils import set_detailed_logging
 
@@ -50,10 +52,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     storage = usage_store(hass, entry.entry_id)
     meter = UsageMeter(hass, entry, storage, await storage.async_load() or {})
+    session_manager = (
+        OpenAILiveSessionManager(meter, config)
+        if config.get(CONF_PROVIDER) == PROVIDER_OPENAI_LIVE
+        else LiveSessionManager(meter)
+    )
     hass.data[DOMAIN][entry.entry_id] = {
-        **entry.data,
-        **entry.options,
-        GEMINI_SESSION_MANAGER_KEY: LiveSessionManager(meter),
+        **config,
+        GEMINI_SESSION_MANAGER_KEY: session_manager,
         GEMINI_TURN_STORE_KEY: TurnStore(),
     }
 

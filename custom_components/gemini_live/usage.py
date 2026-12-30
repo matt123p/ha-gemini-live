@@ -14,11 +14,11 @@ def realtime_usage(response: dict[str, Any]) -> LiveEvent:
     usage = response["usage"]
     counts = _counts(tokens=usage.get("total_tokens"))
     for side in ("input", "output"):
-        details = (
-            usage.get(f"{side}_token_details")
-            or usage.get(f"{side}_tokens_details")
-            or {}
-        )
+        details = usage.get(f"{side}_token_details")
+        if not isinstance(details, dict) or not details:
+            details = usage.get(f"{side}_tokens_details")
+        if not isinstance(details, dict):
+            details = {}
         counts.update(
             _counts(
                 **{

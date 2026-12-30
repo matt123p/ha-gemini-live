@@ -57,7 +57,9 @@ class UsageSensor(SensorEntity):
             self._attr_suggested_display_precision = 6
         elif key.endswith("_ms"):
             self._attr_native_unit_of_measurement = "ms"
-        elif not key.endswith(("requests", "connections")):
+        elif key.endswith("voice_seconds"):
+            self._attr_native_unit_of_measurement = "s"
+        elif not key.endswith(("requests", "connections", "_calls", "_sessions", "_responses")):
             self._attr_native_unit_of_measurement = "tokens"
         self._attr_state_class = (
             SensorStateClass.TOTAL_INCREASING

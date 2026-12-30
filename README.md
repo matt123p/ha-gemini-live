@@ -1,11 +1,11 @@
-# Gemini Live, GPT Realtime, Qwen Realtime, Amazon Nova Sonic, and ElevenLabs Agents for Home Assistant
+# Gemini Live, GPT Live, GPT Realtime, Qwen Realtime, Amazon Nova Sonic, and ElevenLabs Agents for Home Assistant
 
 [![HACS validation](https://img.shields.io/github/actions/workflow/status/matt123p/ha-gemini-live/validate.yml?branch=main&label=HACS%20validation)](https://github.com/matt123p/ha-gemini-live/actions/workflows/validate.yml)
 [![GitHub release](https://img.shields.io/github/v/release/matt123p/ha-gemini-live)](https://github.com/matt123p/ha-gemini-live/releases)
 [![License](https://img.shields.io/github/license/matt123p/ha-gemini-live)](LICENSE)
 
 This custom Home Assistant integration connects the Home Assistant voice pipeline
-directly to Google Gemini Live, OpenAI Realtime, QwenCloud Omni Realtime,
+directly to Google Gemini Live, OpenAI GPT Live, OpenAI Realtime, QwenCloud Omni Realtime,
 Amazon Nova Sonic, or
 ElevenLabs Agents.
 
@@ -48,14 +48,15 @@ The integration deliberately bends that arrangement:
 This design avoids sending the request through separate STT, LLM, and TTS cloud
 calls.
 
-Live connections are kept open per Home Assistant conversation ID.
+Most live connections are kept open per Home Assistant conversation ID.
 Follow-up turns in the same conversation reuse the existing Live session, while
 a new conversation receives a separate session. Home Assistant expires inactive
 conversation sessions after its configured chat-session timeout, at which point
 the matching Live connection is closed.
 
 The shared pipeline talks to a provider-neutral live session contract. Google
-Gemini SDK details live in `gemini.py`, OpenAI WebSocket details in `openai.py`,
+Gemini SDK details live in `gemini.py`, OpenAI WebSocket details in
+`openai.py` (Realtime) and `openai_live.py` (Live),
 QwenCloud WebSocket details in `qwen.py`, Nova Sonic events in `nova.py`,
 signed HTTP/2 streaming in `nova_stream.py`,
 and ElevenLabs Agents details in `elevenlabs.py`. Provider protocol details stay outside
@@ -96,10 +97,10 @@ Your account and region need access to the selected Live model. See Google's
 The [official Gemini integration](#recommended-set-up-both-integrations) can
 also be useful for checking the key and Home Assistant control first.
 
-### OpenAI (ChatGPT) setup
+### OpenAI GPT Realtime setup
 
 1. Follow Home Assistant's [OpenAI API-key and billing instructions](https://www.home-assistant.io/integrations/openai_conversation/#prerequisites).
-2. Add **Gemini Live**, choose **OpenAI**, and enter the key.
+2. Add **Gemini Live**, choose **OpenAI GPT Realtime**, and enter the key.
 3. Select a Realtime model and voice from the offered choices. The integration
    currently defaults to `gpt-realtime-2.1` and the `marin` voice.
 4. Keep **Assist** selected under **LLM APIs** to enable Home Assistant control,
@@ -111,6 +112,39 @@ This provider uses OpenAI's Realtime API. Setup requires an OpenAI API key and
 available API quota; this integration does not offer ChatGPT sign-in. Check your
 [API usage](https://platform.openai.com/usage) and
 [Realtime pricing](https://developers.openai.com/api/docs/pricing).
+
+### OpenAI GPT Live setup
+
+1. Follow the OpenAI API-key and billing instructions above.
+2. Add **Gemini Live**, choose **OpenAI GPT Live**, and enter the key. The defaults
+   are `gpt-live-1.2`, the `marin` voice, and `gpt-6-luna` for delegated work.
+3. Keep **Assist** selected under **LLM APIs** for Home Assistant control and use
+   the matching **GPT Live** conversation, STT, and TTS entities in your pipeline.
+
+GPT Live normally opens a fresh connection after speech or typed input and keeps
+recent context locally for follow-ups. A new spoken request on the same satellite
+and user can take over a reply that's still being generated. After an eligible
+satellite voice turn is cancelled, GPT Live stops sending its reply and can keep
+the connection open for up to three seconds for matching new speech, even if
+Home Assistant did not label the cancellation as a satellite abort.
+**Keep session during playback** is on by default. After the reply goes quiet,
+Assist finishes the reply and estimates remaining playback from its PCM, with a
+one-second margin and a 15-second cap on the extra hold. Hassmic does not report
+a reply-specific playback endpoint, so a late interruption can still require a
+new connection. Turn this off to close at the end of generation and avoid the
+extra active-audio charges (up to about $0.0125 at $0.05/min, before any provider
+rounding). Assist can discard audio it has not handed off yet; audio already sent
+to the satellite is up to its player. GPT Live does not label primary WebSocket
+audio by turn.
+
+For the earliest spoken progress on satellites that fetch streaming TTS, leave
+**Transcribe replies** off. With transcripts enabled, Assist can wait for more
+than 60 characters before notifying the satellite to fetch the audio. A short
+acknowledgment can therefore be delivered together with the final reply.
+
+OpenAI bills active voice time separately from
+[delegated work](https://developers.openai.com/api/docs/guides/live-delegation);
+see [Live session pricing](https://developers.openai.com/api/docs/pricing#live-session-duration).
 
 ### QwenCloud setup
 
@@ -382,7 +416,7 @@ upgrade to the latest version.
 
 | Option | Description |
 | --- | --- |
-| Provider | Google Gemini Live, OpenAI GPT Realtime, QwenCloud, or ElevenLabs Agents. Existing entries default to Gemini. |
+| Provider | Google Gemini Live, OpenAI GPT Live, OpenAI GPT Realtime, QwenCloud, or ElevenLabs Agents. Existing entries default to Gemini. |
 | API key | API key for the selected provider, used for every live connection. |
 | Live model | Provider-specific Realtime model used for voice and typed conversations. |
 | Voice | Provider-specific built-in voice used for native audio responses. |
@@ -503,7 +537,7 @@ Use all three together in the same pipeline:
 1. Open **Settings > Voice assistants**.
 2. Create a new assistant, or edit a dedicated experimental assistant.
 3. Set **Conversation agent** to the configured **Gemini Live**, **GPT Realtime**,
-   **Qwen Realtime**, or **ElevenLabs Agents** entity.
+   **GPT Live**, **Qwen Realtime**, or **ElevenLabs Agents** entity.
 4. Turn **off** Prefer handling commands locally.
 5. Select the matching provider entry for **Speech-to-text**.
 6. Select the matching provider entry for **Text-to-speech**.

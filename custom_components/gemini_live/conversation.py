@@ -6,7 +6,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from homeassistant.components import conversation
+from homeassistant.components import conversation, tts
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
@@ -56,6 +56,7 @@ from .const import (
     PROVIDER_GEMINI,
     PROVIDER_NOVA,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_QWEN,
     PROVIDER_QWEN_CN,
     PROVIDER_ELEVENLABS,
@@ -75,7 +76,9 @@ from .stt import (
     KEEP_LISTENING_TOOL_NAME,
     _add_end_conversation_instruction,
     _add_end_conversation_tool,
+    _async_call_ha_tool,
     follow_up_only_after_question,
+    openai_live_follow_up_enabled,
     _add_search_tool_instruction,
     _async_load_selected_llm_apis,
     _clear_api_issues,
@@ -86,11 +89,12 @@ from .stt import (
     _validate_tool_results,
 )
 from .openai import OpenAIRealtimeClient
+from .openai_live import OpenAILiveClient, OpenAILiveError
 from .nova import NovaBedrockClient
 from .qwen import QwenRealtimeClient
 from .elevenlabs import ElevenLabsAgentsClient
 from .device import entry_device_info
-from .runtime import AudioStream, new_conversation_id
+from .runtime import AudioStream, TurnStore, active_intent_tts_token, new_conversation_id
 from .sounds import PLAY_SOUND_TOOL_NAME, async_sound_response
 from .utils import PCMStreamResampler, pcm_to_wav
 
@@ -107,6 +111,7 @@ async def async_setup_entry(
     provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
     entity_class = {
         PROVIDER_OPENAI: GPTRealtimeConversationAgent,
+        PROVIDER_OPENAI_LIVE: GPTLiveConversationAgent,
         PROVIDER_QWEN: QwenRealtimeConversationAgent,
         PROVIDER_QWEN_CN: QwenChinaConversationAgent,
         PROVIDER_NOVA: NovaBedrockConversationAgent,
@@ -135,6 +140,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
     error_response = "Sorry, I could not get a response from the live model."
     supported_language_codes = SUPPORTED_LANGUAGES
     supports_search_grounding = False
+    uses_openai_live = False
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Initialize the agent."""
@@ -152,6 +158,31 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         if assistant_text == self.tts_placeholder:
             return f"{self.tts_placeholder} {uuid4().hex[:8]}"
         return assistant_text
+
+    def _tts_result_stream(self, token: str | None) -> tts.ResultStream | None:
+        """Only bind the result stream for the matching integration entry."""
+        if token and (stream := tts.async_get_stream(self.hass, token)):
+            engine = tts.get_engine_instance(self.hass, stream.engine)
+            if getattr(engine, "unique_id", None) == f"{self.entry.entry_id}_tts":
+                return stream
+        return None
+
+    def _bind_audio(
+        self, turn_store: TurnStore, audio: bytes | AudioStream, stream: tts.ResultStream | None
+    ) -> str | None:
+        """Bind native audio to an exact key; return the key for unbound results."""
+        key = f"{self.tts_placeholder} {uuid4().hex}"
+        turn_store.add_audio(key, audio)
+        if stream is None:
+            return key
+
+        async def message():
+            yield key
+
+        # Core's per-run stream accepts its first input only. Give it the
+        # exact key before Assist offers it the display transcript.
+        stream.async_set_message_stream(message())
+        return None
 
     @property
     def supported_features(self) -> conversation.ConversationEntityFeature:
@@ -186,13 +217,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         self,
         llm_context: llm.LLMContext,
     ) -> tuple[llm.APIInstance | None, list[LiveTool], str]:
-        """Load HA Assist tools and the final live-model instruction."""
+        """Load HA Assist tools and their instructions for the model that calls them."""
         config = {**self.entry.data, **self.entry.options}
-        custom_instruction = config.get(CONF_SYSTEM_INSTRUCTION, "")
+        base_instruction = config.get(CONF_SYSTEM_INSTRUCTION) or self.default_system_instruction
         sound_responses_enabled = bool(
             config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
         )
         keep_listening = follow_up_only_after_question(config)
+        if self.uses_openai_live:
+            keep_listening &= openai_live_follow_up_enabled(config)
         if self.supports_search_grounding:
             encourage_web_search = bool(
                 config.get(
@@ -207,42 +240,11 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     DEFAULT_ENCOURAGE_WEB_SEARCH,
                 )
             )
-        system_instruction = custom_instruction or self.default_system_instruction
-
-        api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
-        if not api_ids:
-            live_tools = _add_end_conversation_tool(
-                [],
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
+        def assemble(llm_api: llm.APIInstance | None) -> tuple[list[LiveTool], str]:
+            tools = llm_api.tools if llm_api is not None else []
             system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=self.supports_search_grounding,
-            )
-            system_instruction = _add_end_conversation_instruction(
-                system_instruction,
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
-            return None, live_tools, system_instruction
-
-        try:
-            llm_api = await _async_load_selected_llm_apis(
-                self.hass, api_ids, llm_context
-            )
-            api_prompt = llm_api.api_prompt
-            if custom_instruction:
-                system_instruction = f"{custom_instruction}\n\n{api_prompt}"
-            else:
-                system_instruction = (
-                    self.default_system_instruction + "\n\n" + api_prompt
-                )
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                llm_api.tools,
+                llm_api.api_prompt if llm_api is not None else "",
+                tools,
                 encourage_web_search,
                 native_search_grounding=self.supports_search_grounding,
             )
@@ -254,53 +256,47 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
             live_tools = _add_end_conversation_tool(
                 _format_tools_for_live(
-                    llm_api.tools,
+                    tools,
                     llm_api.custom_serializer,
                     encourage_web_search and not self.supports_search_grounding,
-                ),
+                ) if llm_api is not None else [],
                 enable_sound_responses=sound_responses_enabled,
                 keep_listening=keep_listening,
             )
 
-            _LOGGER.debug(
-                "Conversation text path loaded %d Home Assistant LLM tools",
-                len(live_tools),
-            )
-            return llm_api, live_tools, system_instruction
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning(
-                "Could not load selected Home Assistant LLM APIs %s for text "
-                "path: %s. Tools will be unavailable.",
-                api_ids,
-                exc,
-            )
-            live_tools = _add_end_conversation_tool(
-                [],
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
-            system_instruction = _add_search_tool_instruction(
-                system_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=self.supports_search_grounding,
-            )
-            system_instruction = _add_end_conversation_instruction(
-                system_instruction,
-                enable_sound_responses=sound_responses_enabled,
-                keep_listening=keep_listening,
-            )
-            return (
-                None,
-                live_tools,
-                system_instruction,
-            )
+            if not self.uses_openai_live:
+                system_instruction = f"{base_instruction}\n\n{system_instruction.lstrip()}"
+            return live_tools, system_instruction
+
+        api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
+        if api_ids:
+            try:
+                llm_api = await _async_load_selected_llm_apis(self.hass, api_ids, llm_context)
+                live_tools, system_instruction = assemble(llm_api)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not load selected Home Assistant LLM APIs %s for text "
+                    "path: %s. Tools will be unavailable.",
+                    api_ids,
+                    exc,
+                )
+            else:
+                _LOGGER.debug(
+                    "Conversation text path loaded %d Home Assistant LLM tools",
+                    len(live_tools),
+                )
+                return llm_api, live_tools, system_instruction
+
+        live_tools, system_instruction = assemble(None)
+        return None, live_tools, system_instruction
 
     async def _async_process_text_live(
         self,
         user_text: str,
         user_input: conversation.ConversationInput,
         conversation_id: str,
+        *,
+        result_stream: tts.ResultStream | None = None,
     ) -> str | None:
         """Send typed text to the live model and cache its audio for TTS."""
         turn_id = uuid4().hex[:8]
@@ -314,7 +310,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             _LOGGER.error("Credentials not configured for %s", self.integration_name)
             return None
 
-        llm_api, live_tools, system_instruction = await self._async_get_llm_api(
+        llm_api, live_tools, tool_instruction = await self._async_get_llm_api(
             user_input.as_llm_context(self.integration_domain)
         )
         entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
@@ -326,9 +322,18 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             voice=voice,
             speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
-            system_instruction=system_instruction,
+            system_instruction=(
+                config.get(CONF_SYSTEM_INSTRUCTION) or self.default_system_instruction
+                if self.uses_openai_live else tool_instruction
+            ),
+            backend_context=tool_instruction if self.uses_openai_live else "",
+            history_key=(
+                ("chat", conversation_id, user_input.context.user_id)
+                if self.uses_openai_live else None
+            ),
             tools=live_tools,
             transcribe_output=True,
+            speak_typed_input=self.uses_openai_live and result_stream is not None,
             affective_dialog=bool(
                 config.get(CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG)
             ),
@@ -382,9 +387,10 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
                 )
                 loop = asyncio.get_running_loop()
-                async with asyncio.timeout(timeout) as inactivity:
+                async with asyncio.timeout(None if self.uses_openai_live else timeout) as inactivity:
                     async for response in session.receive():
-                        inactivity.reschedule(loop.time() + timeout)
+                        if not self.uses_openai_live:
+                            inactivity.reschedule(loop.time() + timeout)
                         if response.tool_calls:
                             function_responses = []
                             for call in response.tool_calls:
@@ -409,8 +415,14 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                         "conversation_ended": True,
                                     }
                                 elif tool_name == KEEP_LISTENING_TOOL_NAME:
-                                    session_manager.request_listen(conversation_id)
-                                    tool_result = {"success": True, "will_listen": True}
+                                    if self.uses_openai_live and not (
+                                        follow_up_only_after_question(config)
+                                        and openai_live_follow_up_enabled(config)
+                                    ):
+                                        tool_result = {"error": "Follow-up tool is disabled"}
+                                    else:
+                                        session_manager.request_listen(conversation_id)
+                                        tool_result = {"success": True, "will_listen": True}
                                 elif tool_name == PLAY_SOUND_TOOL_NAME:
                                     if not sound_responses_enabled:
                                         tool_result = {
@@ -435,21 +447,10 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                                                 f"[Sound: {tool_result['sound']}]"
                                             )
                                             wav_data = pcm_to_wav(pcm, 16000)
-                                elif llm_api is not None:
-                                    try:
-                                        tool_result = await llm_api.async_call_tool(
-                                            llm.ToolInput(
-                                                tool_name=tool_name,
-                                                tool_args=tool_args,
-                                            )
-                                        )
-                                    except Exception as err:  # noqa: BLE001
-                                        _LOGGER.error(
-                                            "Tool %s failed: %s", tool_name, err
-                                        )
-                                        tool_result = {"error": str(err)}
                                 else:
-                                    tool_result = {"error": "HA LLM API not available"}
+                                    tool_result = await _async_call_ha_tool(
+                                        llm_api, tool_name, tool_args, _LOGGER
+                                    )
                                 tool_result = _validate_tool_results(tool_result)
 
                                 _LOGGER.debug(
@@ -499,11 +500,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         except BudgetExceeded as exc:
             return str(exc)
         except TimeoutError:
+            if self.uses_openai_live:
+                session_manager.complete_conversation(conversation_id)
             _LOGGER.error(
                 "[turn=%s] %s text path timed out", turn_id, self.integration_name
             )
             return None
         except Exception as exc:  # noqa: BLE001
+            if self.uses_openai_live and isinstance(exc, OpenAILiveError):
+                session_manager.complete_conversation(conversation_id)
             if user_message := _user_visible_api_error(exc):
                 _report_api_error(
                     self.hass, self.entry, self.integration_domain, user_message
@@ -531,8 +536,13 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
 
         assistant_text = "".join(text_response_parts)
 
+        if resampler is not None and not sound_selected:
+            resampled_pcm_chunks.append(resampler.flush())
+            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks), resampler.output_rate)
         if not assistant_text:
-            if conversation_ended:
+            if self.uses_openai_live and wav_data and result_stream is not None:
+                assistant_text = "Audio reply."
+            elif conversation_ended:
                 # The model ended the conversation via the end_conversation
                 # tool without producing any text; that is a normal outcome.
                 _LOGGER.debug(
@@ -547,10 +557,8 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 )
                 return None
 
-        if resampler is not None and not sound_selected:
-            resampled_pcm_chunks.append(resampler.flush())
-            wav_data = pcm_to_wav(b"".join(resampled_pcm_chunks), resampler.output_rate)
-        turn_store.add_audio(assistant_text, wav_data)
+        if wav_data and result_stream is not None:
+            self._bind_audio(turn_store, wav_data, result_stream)
 
         _LOGGER.warning(
             "[turn=%s] conversation text path complete text_chars=%d audio_chunks=%d wav_bytes=%d elapsed=%.3fs",
@@ -585,6 +593,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         _LOGGER.debug("Conversation Agent received input text: %s", input_text)
 
         voice_turn = turn_store.take_voice_turn(conversation_id, input_text)
+        speech_key = None
         if voice_turn:
             if voice_turn.complete_conversation:
                 session_manager.complete_conversation(conversation_id)
@@ -592,13 +601,17 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
             fallback_assistant_text = self._ensure_unique_tts_placeholder(
                 voice_turn.assistant_text
             )
+            result_stream = self._tts_result_stream(voice_turn.tts_token)
+            if voice_turn.audio and (result_stream is not None or not voice_turn.tts_token):
+                speech_key = self._bind_audio(turn_store, voice_turn.audio, result_stream)
+            elif voice_turn.audio and self.uses_openai_live:
+                _LOGGER.warning(
+                    "GPT Live received native audio but could not bind Assist playback; "
+                    "check that the pipeline uses STT, conversation and TTS from the same GPT Live entry"
+                )
             if voice_turn.assistant_text_stream is not None:
                 if not isinstance(voice_turn.audio, AudioStream):
                     raise RuntimeError("Streaming transcript has no streaming audio")
-                turn_store.add_streaming_audio(
-                    voice_turn.assistant_text_stream,
-                    voice_turn.audio,
-                )
 
                 async def transcript_deltas():
                     """Yield the live model's response transcript into Home Assistant."""
@@ -610,17 +623,31 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                     if not received_text:
                         yield {"content": fallback_assistant_text}
 
-                async for _content in chat_log.async_add_delta_content_stream(
-                    self.entity_id,
-                    transcript_deltas(),
-                ):
-                    pass
+                try:
+                    if speech_key is None:
+                        async for _content in chat_log.async_add_delta_content_stream(
+                            self.entity_id,
+                            transcript_deltas(),
+                        ):
+                            pass
+                    else:
+                        # Without a run stream only the result speech can carry
+                        # the key. Keep the display transcript in the chat log.
+                        async for _chunk in voice_turn.assistant_text_stream.async_chunks():
+                            pass
+                except asyncio.CancelledError as err:
+                    if voice_turn.on_cancel:
+                        voice_turn.on_cancel(err)
+                    raise
                 assistant_text = (
                     voice_turn.assistant_text_stream.text or fallback_assistant_text
                 )
+                if speech_key is not None:
+                    chat_log.async_add_assistant_content_without_tools(
+                        conversation.AssistantContent(agent_id=self.entity_id, content=assistant_text)
+                    )
             else:
                 assistant_text = fallback_assistant_text
-                turn_store.add_audio(assistant_text, voice_turn.audio)
                 chat_log.async_add_assistant_content_without_tools(
                     conversation.AssistantContent(
                         agent_id=self.entity_id,
@@ -630,11 +657,15 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         else:
             session_manager.reset_conversation(conversation_id)
             user_transcript = input_text
+            token = active_intent_tts_token(
+                self.hass, getattr(user_input, "context", None), conversation_id
+            )
             assistant_text = (
                 await self._async_process_text_live(
                     input_text,
                     user_input,
                     conversation_id,
+                    result_stream=self._tts_result_stream(token),
                 )
                 or self.error_response
             )
@@ -648,7 +679,7 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
         self._fire_conversation_entry(user_transcript, assistant_text)
 
         intent_response = IntentResponse(language=language)
-        intent_response.async_set_speech(assistant_text)
+        intent_response.async_set_speech(speech_key or assistant_text)
 
         keep_listening = session_manager.should_continue_conversation(
             conversation_id,
@@ -656,6 +687,9 @@ class LiveModelConversationAgent(conversation.ConversationEntity):
                 {**self.entry.data, **self.entry.options}
             ),
         )
+        if self.uses_openai_live:
+            config = {**self.entry.data, **self.entry.options}
+            keep_listening = keep_listening and openai_live_follow_up_enabled(config)
         if keep_listening and voice_turn and voice_turn.speech_profile:
             session_manager.set_follow_up_profile(conversation_id, voice_turn.speech_profile)
         return conversation.ConversationResult(
@@ -700,6 +734,23 @@ class GPTRealtimeConversationAgent(LiveModelConversationAgent):
     async def _async_create_client(self, api_key: str) -> OpenAIRealtimeClient:
         """Create an OpenAI Realtime WebSocket client."""
         return OpenAIRealtimeClient(async_get_clientsession(self.hass), api_key)
+
+
+class GPTLiveConversationAgent(LiveModelConversationAgent):
+    """Handle Assist handoffs and typed input through OpenAI Live."""
+
+    integration_name = "GPT Live"
+    conversation_event = "gpt_live_conversation_entry"
+    uses_openai_live = True
+    default_system_instruction = OPENAI_SYSTEM_INSTRUCTION
+    error_response = "Sorry, I could not get a response from GPT Live."
+
+    async def _async_create_client(self, api_key: str) -> OpenAILiveClient:
+        return OpenAILiveClient(
+            async_get_clientsession(self.hass),
+            {**self.entry.data, **self.entry.options},
+            self.hass.data[self.integration_domain][self.entry.entry_id][self.session_manager_key],
+        )
 
 
 class QwenRealtimeConversationAgent(LiveModelConversationAgent):

@@ -1,11 +1,14 @@
 """Compatibility with HA Core 2026.10 ToolResult and earlier JSON results."""
+import asyncio
 from dataclasses import dataclass
 from datetime import date, time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from google.genai import types
 import pytest
 from homeassistant.helpers import llm
-from gemini_live.stt import _validate_tool_results
+from gemini_live.stt import _async_call_ha_tool, _validate_tool_results
 
 
 @dataclass(slots=True)
@@ -52,3 +55,22 @@ def test_plain_dictionary_remains_supported(tool_result_type):
 def test_old_core_without_tool_result_class(monkeypatch):
     monkeypatch.delattr(llm, "ToolResult", raising=False)
     assert _validate_tool_results({"error": "Unavailable"}) == {"error": "Unavailable"}
+
+
+async def test_ordinary_ha_tool_errors_do_not_swallow_cancellation():
+    call = AsyncMock(side_effect=ValueError("Invalid target"))
+    api = SimpleNamespace(async_call_tool=call)
+    logger = Mock()
+    assert await _async_call_ha_tool(None, "SetState", {}, logger) == {
+        "error": "HA LLM API not available"
+    }
+    args = {"entity_id": "light.desk"}
+    assert await _async_call_ha_tool(api, "SetState", args, logger) == {
+        "error": "Invalid target"
+    }
+    assert call.await_args.args[0].tool_name == "SetState"
+    assert call.await_args.args[0].tool_args == args
+    logger.error.assert_called_once()
+    call.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await _async_call_ha_tool(api, "SetState", args, logger)

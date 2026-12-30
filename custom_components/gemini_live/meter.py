@@ -15,10 +15,12 @@ from .const import (
     CONF_PROVIDER,
     DOMAIN,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_QWEN,
     PROVIDER_QWEN_CN,
 )
 from .live import LiveEvent, LiveSession, LiveToolResponse
+from .usage import realtime_usage
 
 USAGE_OPTIONS = "usage_budget"
 PERIODS = ("day", "month")
@@ -30,6 +32,11 @@ PRICE_KEYS = (
     "price_input_audio",
     "price_output_audio",
     "price_cached",
+)
+LIVE_USAGE_TOTALS = (
+    "voice_seconds", "unconfirmed_sessions", "delegated_responses",
+    "delegated_input", "delegated_output", "delegated_cached", "delegated_tokens",
+    "function_calls", "web_search_calls",
 )
 
 
@@ -71,6 +78,7 @@ class UsageMeter:
         self.hass = hass
         self.entry = entry
         self.options = entry.options.get(USAGE_OPTIONS, {})
+        self.duration_billed = entry.data.get(CONF_PROVIDER) == PROVIDER_OPENAI_LIVE
         self.per_response_usage = entry.data.get(CONF_PROVIDER) in (
             PROVIDER_OPENAI,
             PROVIDER_QWEN,
@@ -95,9 +103,10 @@ class UsageMeter:
 
     def snapshot(self) -> dict:
         result = dict(self.data.get("last", {}))
+        result.update(self.data.get("last_live", {}))
         for period in PERIODS:
             row = self.data[period]
-            for key in (*LIMITS, "connections"):
+            for key in (*LIMITS, "connections", *LIVE_USAGE_TOTALS):
                 if key in row and not row.get("missing_" + key):
                     result[f"{period}_{key}"] = row[key]
         result["budget_blocked"] = "yes" if self.blocked() else "no"
@@ -162,6 +171,47 @@ class UsageMeter:
                     row[key] = row.get(key, 0) + value
         self.changed()
 
+    def record_live_backend(self, response: dict) -> None:
+        """Record one distinct delegated response's usage for token budgets."""
+        response_id = response.get("id")
+        if response_id in self.seen:
+            return
+        if response_id:
+            self.seen.append(response_id)
+        usage = {}
+        if isinstance(response.get("usage"), dict):
+            usage = realtime_usage(response).usage or {}
+        self.add(
+            tokens=usage.get("tokens"),
+            delegated_responses=1,
+            **{f"delegated_{key}": usage[key]
+               for key in ("input", "output", "cached", "tokens") if key in usage},
+        )
+
+    def reserve_live_start(self) -> None:
+        """Check and reserve together before attempting a billable session.start."""
+        self.check()
+        self.add(requests=1, connections=1)
+
+    def record_unfinished_live_backend(self) -> None:
+        """Do not admit new work under a token cap with unmeasured usage."""
+        if any(self.options.get(f"limit_{period}_tokens") for period in PERIODS):
+            self.add(tokens=None)
+
+    def record_live_session(
+        self, seconds: int | None, finalized: bool, function_calls: int, web_search_calls: int
+    ) -> None:
+        """Record one duration snapshot; partial reports are explicitly unconfirmed."""
+        counts = {
+            "unconfirmed_sessions": int(not finalized or seconds is None),
+            "function_calls": function_calls,
+            "web_search_calls": web_search_calls,
+        }
+        if seconds is not None:
+            counts["voice_seconds"] = seconds
+        self.data["last_live"] = counts
+        self.add(**counts)
+
 
 class MeteredTurn:
     """Wrap one acquisition, including tool continuations on the same session."""
@@ -189,6 +239,10 @@ class MeteredTurn:
     def _start(self) -> None:
         if self.started is not None:
             return
+        if self.meter.duration_billed:
+            # GPT Live reserves at session.start, before any input is sent.
+            self.started = monotonic()
+            return
         # Recheck after connection setup. Another satellite may have used the
         # last available request while this one was connecting.
         self.meter.check()
@@ -205,7 +259,8 @@ class MeteredTurn:
         await self.session.send_audio(audio)
 
     async def end_audio(self) -> None:
-        self.meter.check(continuation=True)
+        if not self.meter.duration_billed:
+            self.meter.check(continuation=True)
         await self.session.end_audio()
 
     async def send_text(self, text: str) -> None:
@@ -221,7 +276,9 @@ class MeteredTurn:
             return
         rates = self.meter.options
         updates = {}
-        if self.pending or (final and self.responded and not self.reported):
+        if self.pending or (
+            final and self.responded and not self.reported and not self.meter.duration_billed
+        ):
             self.reported = True
             updates["tokens"] = self.pending.get("tokens")
             if rates.get("price_input"):

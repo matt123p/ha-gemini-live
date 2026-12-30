@@ -501,17 +501,22 @@ async def test_typed_sound_response_and_invalid_sound_fallback(
 
     agent._async_get_llm_api = fake_llm_api
     user_input = SimpleNamespace(as_llm_context=lambda _domain: None)
+    playback = []
     try:
         response = await agent._async_process_text_live(
-            "Just beep", user_input, "conversation-1"
+            "Just beep", user_input, "conversation-1",
+            result_stream=SimpleNamespace(async_set_message_stream=playback.append),
         )
+        audio_key = await anext(playback[0])
+        await playback[0].aclose()
+        assert turns.take_audio(response) is None
         if not arguments and enabled:
             assert response == "[Sound: done]"
-            assert turns.take_audio(response) == pcm_to_wav(load_sound_pcm())
+            assert turns.take_audio(audio_key) == pcm_to_wav(load_sound_pcm())
             assert session.tool_responses[0].response["success"]
         else:
             assert response == "Fallback speech"
-            assert turns.take_audio(response) == pcm_to_wav(AUDIO_A, 48000)
+            assert turns.take_audio(audio_key) == pcm_to_wav(AUDIO_A, 48000)
             assert "error" in session.tool_responses[0].response
         assert (
             manager.should_continue_conversation("conversation-1")
@@ -803,11 +808,13 @@ async def test_audio_entry_point_forwards_resolved_pipeline_context(
             "conversation-1",
             "device-1",
             source_context,
+            "tts-token",
+            None,
         ),
     )
 
     async def fake_run(*args):
-        captured_contexts.append(args[-1])
+        captured_contexts.append(args[-2:])
         result = SpeechResult("user request", SpeechResultState.SUCCESS)
         args[9].set_result(result)
         return result
@@ -827,7 +834,7 @@ async def test_audio_entry_point_forwards_resolved_pipeline_context(
     )
 
     assert result.text == "user request"
-    assert captured_contexts == [source_context]
+    assert captured_contexts == [(source_context, "tts-token")]
 
 
 @pytest.mark.parametrize("entity_class", ENTITY_CLASSES)
@@ -856,7 +863,7 @@ async def test_barge_in_drops_provider_transcript_when_transcription_disabled(
     # Assistant; pin it so the published turn can be looked up below.
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
-        lambda *_args, **_kwargs: ("conversation-1", None, None),
+        lambda *_args, **_kwargs: ("conversation-1", None, None, None, None),
     )
 
     mic = MicStream()

@@ -19,6 +19,14 @@ CONF_FOLLOW_UP_ONLY_AFTER_QUESTION = "follow_up_only_after_question"
 CONF_THINKING_LEVEL = "thinking_level"
 CONF_ENABLE_ANNOUNCEMENTS = "enable_announcements"
 CONF_SUPPORT_BARGE_IN = "support_barge_in"
+CONF_BACKEND_MODEL = "backend_model"
+CONF_BACKEND_INSTRUCTIONS = "backend_instructions"
+CONF_SPEECH_EAGERNESS = "speech_eagerness"
+CONF_WEB_SEARCH = "web_search"
+CONF_FOLLOW_UP_TIMEOUT = "follow_up_timeout"
+CONF_KEEP_SESSION_DURING_PLAYBACK = "keep_session_during_playback"
+CONF_CONTEXT_EXPIRY = "context_expiry"
+CONF_TRANSCRIBE = "transcribe"
 CONF_AFFECTIVE_DIALOG = "affective_dialog"
 CONF_RESPONSE_TIMEOUT = "response_timeout"
 CONF_FOLLOW_UP_SENSITIVITY = "follow_up_sensitivity"
@@ -40,6 +48,19 @@ MIN_RESPONSE_TIMEOUT = 15
 MAX_RESPONSE_TIMEOUT = 120
 PROVIDER_GEMINI = "gemini"
 PROVIDER_OPENAI = "openai"
+PROVIDER_OPENAI_LIVE = "openai_live"
+OPENAI_LIVE_MODEL = "gpt-live-1.2"
+OPENAI_LIVE_BACKEND_MODEL = "gpt-6-luna"
+OPENAI_LIVE_FOLLOW_UP_TIMEOUT = 9
+OPENAI_LIVE_CONTEXT_EXPIRY = 900
+DEFAULT_KEEP_SESSION_DURING_PLAYBACK = True
+OPENAI_LIVE_VOICES = (
+    "marin", "yomna", "nader", "pearl", "quartz", "ripple", "halo", "vesper",
+    "aabha", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon",
+    "delta", "cinder", "calandria", "compas", "hornero", "luciernaga", "destello",
+    "senda", "lino", "nuri", "juni", "flitz", "brise", "sillage", "nira",
+    "harema", "shida", "noeul", "sandeul", "bailin", "tanyang", "yaz", "orkun",
+)
 PROVIDER_PERSONAPLEX = "personaplex"
 PROVIDER_QWEN = "qwen"
 PROVIDER_QWEN_CN = "qwen_cn"
@@ -149,6 +170,26 @@ OPENAI_SYSTEM_INSTRUCTION = (
     "Include necessary context, clarification, or a brief follow-up question, but "
     "avoid unnecessary background, repetition, and conversational filler. Give "
     "more detail when the user asks for it or when the task genuinely needs it."
+)
+OPENAI_LIVE_DELEGATION_INSTRUCTION = (
+    "Speak in the user's language. Ask a question only when you need more "
+    "information. Delegate Home Assistant actions, state lookups, and requests to end or "
+    "continue listening to the backend. Delegate promptly without waiting for "
+    "speech to finish. While the work is still pending, give one brief spoken "
+    "acknowledgment of what you are doing. If the result is already available, "
+    "skip the acknowledgment and report the result directly. Never claim success "
+    "before the backend confirms it. Keep quiet until there is a request and avoid filler."
+)
+OPENAI_LIVE_FOLLOW_UP_INSTRUCTION = (
+    " When you need the caller to answer a question, delegate opening "
+    "the follow-up listening turn before asking the question."
+)
+OPENAI_LIVE_SEARCH_INSTRUCTION = " Delegate requests that need up-to-date web information."
+OPENAI_LIVE_BACKEND_INSTRUCTION = (
+    "You support a Home Assistant voice conversation. Use the available Home "
+    "Assistant tools for device status and actions. Ask for clarification when "
+    "needed and report success only after a tool confirms it. Return concise "
+    "facts or the next question for the voice assistant to communicate."
 )
 
 ELEVENLABS_SYSTEM_INSTRUCTION = (

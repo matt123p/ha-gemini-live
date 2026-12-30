@@ -5,8 +5,8 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-import voluptuous as vol
 from homeassistant.const import CONF_LLM_HASS_API
+import voluptuous as vol
 from gemini_live.config_flow import (
     GeminiLiveConfigFlow,
     GeminiLiveOptionsFlowHandler,
@@ -37,6 +37,7 @@ from gemini_live.const import (
     GEMINI_LIVE_1_MODEL,
     PROVIDER_GEMINI,
     PROVIDER_OPENAI,
+    PROVIDER_OPENAI_LIVE,
     PROVIDER_PERSONAPLEX,
 )
 from gemini_live.gemini import GeminiVoice
@@ -456,6 +457,23 @@ def test_unsupported_model_settings_are_removed() -> None:
 
     assert CONF_AFFECTIVE_DIALOG not in result
     assert CONF_THINKING_LEVEL not in result
+
+
+async def test_gpt_live_options_save_shared_thinking_level(monkeypatch):
+    entry = SimpleNamespace(
+        data={"provider": PROVIDER_OPENAI_LIVE, "api_key": "key"}, options={},
+    )
+    monkeypatch.setattr(GeminiLiveOptionsFlowHandler, "config_entry", entry)
+    monkeypatch.setattr("gemini_live.config_flow.llm.async_get_apis", lambda _hass: [])
+    flow = GeminiLiveOptionsFlowHandler()
+    flow.hass = SimpleNamespace()
+    flow.flow_id = "test"
+    flow.handler = "test-entry"
+    form = await flow.async_step_model()
+    schema = form["data_schema"]
+    assert schema({})[CONF_THINKING_LEVEL] == ""
+    saved = await flow.async_step_model(schema({CONF_THINKING_LEVEL: "xhigh"}))
+    assert saved["data"][CONF_THINKING_LEVEL] == "xhigh"
 
 
 def test_schema_shows_barge_in_for_both_providers(monkeypatch) -> None:
