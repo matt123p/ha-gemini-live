@@ -55,6 +55,8 @@ _MEDIA_EVENTS = {
 _REPLY_GAP = 3.0
 _DELEGATED_REPLY_GAP = 3.0
 _ABORT_HANDOFF_LIMIT = 3.0
+_PLAYBACK_HOLD_LIMIT = 15.0
+_PLAYBACK_MARGIN = 1.0
 _DELEGATION_TIMEOUT = 90.0
 _OUTPUT_RMS_FLOOR = 32  # About -60 dBFS in signed PCM16.
 _QUIET_PCM_LIMIT = int(_REPLY_GAP * 48000)  # 24 kHz mono PCM16 bytes per second.
@@ -120,6 +122,7 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
         self, conversation_id: str, client: LiveClient, config: LiveConfig,
         *, stop_playback: Callable[[], None] | None = None, trace_id: str | None = None,
         satellite_id: str | None = None,
+        estimated_playout_end: Callable[[], float] | None = None,
     ) -> AsyncIterator[LiveSession]:
         """Claim a live voice turn or restore its context on a new socket."""
         key = config.history_key
@@ -156,6 +159,8 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                 ):
                     if previous.held is None:
                         self._detach_voice_turn(previous)
+                    else:
+                        previous.stop_playback()
                     scoped.claiming = previous
                 else:
                     if HANDOFF_LOGGER.isEnabledFor(logging.DEBUG) and stop_playback is not None:
@@ -197,6 +202,8 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                     )
                     if previous.expires is not None:
                         due = min(due, previous.expires.when())
+                    if session.playback_due is not None:
+                        due = min(due, session.playback_due)
                     try:
                         async with asyncio.timeout_at(due):
                             await asyncio.gather(asyncio.shield(previous.task), return_exceptions=True)
@@ -239,6 +246,10 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
             async with super().acquire(conversation_id, client, config) as turn:
                 if scoped and isinstance(turn, MeteredTurn) and isinstance(turn.session, OpenAILiveSession):
                     scoped.session = turn.session
+                    if key[0] == "device" and satellite_id is not None and estimated_playout_end is not None:
+                        scoped.session.estimated_playout_end = lambda: (
+                            estimated_playout_end() if self._can_park_turn(key, scoped) else None
+                        )
                     if stop_playback is not None:
                         reused = previous is not None and scoped.session is previous.session
                         HANDOFF_LOGGER.debug(
@@ -246,6 +257,16 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                             trace_id, previous.trace_id if previous else None, "reused" if reused else "new",
                         )
                 yield turn
+                if (
+                    scoped is not None and scoped.session is not None
+                    and scoped.session.playback_due is not None and scoped.session.can_handoff
+                    and self._can_park_turn(key, scoped)
+                ):
+                    self._remember(key, scoped.session)
+                    self._detach_voice_turn(scoped, stop_playback=False)
+                    self._set_expiry(key, scoped, scoped.session.playback_due)
+                    scoped.session.watch_playback_hold()
+                    HANDOFF_LOGGER.debug("turn=%s socket held for estimated playback", trace_id)
         except asyncio.CancelledError:
             if key is not None and scoped is not None and scoped.session is not None:
                 self._remember(key, scoped.session)
@@ -270,15 +291,17 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
             ):
                 continue
             if turn.held is not None:
+                # A cut during playback uses the interruption window, never extending the hold.
+                due = asyncio.get_running_loop().time() + _ABORT_HANDOFF_LIMIT
+                if turn.expires is not None and due < turn.expires.when():
+                    self._set_expiry(key, turn, due)
+                turn.stop_playback()
                 return
             connection = self._connections.get(turn.conversation_id)
             if (
-                self._unloaded
+                not self._can_park_turn(key, turn)
                 or turn.session is None or not turn.session.can_handoff
                 or connection is None or connection.session is not turn.session
-                or turn.conversation_id in self._cancel_tasks
-                or turn.conversation_id in self._completed_conversations
-                or turn.conversation_id in self._sessions_to_retire
             ):
                 if HANDOFF_LOGGER.isEnabledFor(logging.DEBUG):
                     session = turn.session
@@ -299,19 +322,33 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
             self._remember(key, turn.session)
             self._detach_voice_turn(turn)
             loop = asyncio.get_running_loop()
-            turn.expires = loop.call_at(
-                min(loop.time() + _ABORT_HANDOFF_LIMIT, turn.session._session_due),
-                self._expire_voice_turn, key, turn,
-            )
+            due = min(loop.time() + _ABORT_HANDOFF_LIMIT, turn.session._session_due)
+            if turn.session.playback_due is not None:
+                due = min(due, turn.session.playback_due)
+            self._set_expiry(key, turn, due)
             HANDOFF_LOGGER.debug(
                 "turn=%s cancelled socket held: remaining_ms=%.0f",
                 turn.trace_id, (turn.expires.when() - loop.time()) * 1000,
             )
             return
 
-    def _detach_voice_turn(self, turn: _ScopedTurn) -> None:
+    def _can_park_turn(self, key: tuple[str, str, str | None], turn: _ScopedTurn) -> bool:
+        return (
+            self._scope_turns.get(key) is turn and not self._unloaded
+            and turn.conversation_id not in self._completed_conversations
+            and turn.conversation_id not in self._sessions_to_retire
+            and turn.conversation_id not in self._cancel_tasks
+        )
+
+    def _set_expiry(self, key: tuple[str, str, str | None], turn: _ScopedTurn, due: float) -> None:
+        if turn.expires is not None:
+            turn.expires.cancel()
+        turn.expires = asyncio.get_running_loop().call_at(due, self._expire_voice_turn, key, turn)
+
+    def _detach_voice_turn(self, turn: _ScopedTurn, *, stop_playback: bool = True) -> None:
         turn.held = self._connections.pop(turn.conversation_id)
-        turn.stop_playback()
+        if stop_playback:
+            turn.stop_playback()
         turn.session.stop_silence()
 
     def _expire_voice_turn(
@@ -461,6 +498,9 @@ class OpenAILiveSession:
         self._close_task: asyncio.Task[list[LiveEvent]] | None = None
         self._close_reason: str | None = None
         self._reader_lock = asyncio.Lock()
+        self.estimated_playout_end: Callable[[], float | None] | None = None
+        self.playback_due: float | None = None
+        self._playback_reader: asyncio.Task[None] | None = None
         self._deadline: asyncio.TimerHandle | None = None
         self._session_due = 0.0
         self._delegation_due: float | None = None
@@ -514,15 +554,45 @@ class OpenAILiveSession:
     def can_handoff(self) -> bool:
         return (
             self._supports_handoff and self.is_open and self._input_ended_at is not None
-            and bool(self.user_text) and not self.completed
+            and bool(self.user_text) and (
+                not self.completed or (
+                    self.playback_due is not None and asyncio.get_running_loop().time() < self.playback_due
+                )
+            )
         )
 
     def stop_silence(self) -> None:
         if self._silence_task is not None:
             self._silence_task.cancel()
 
+    def watch_playback_hold(self) -> None:
+        self._playback_reader = asyncio.create_task(self._read_during_playback_hold())
+
+    async def _stop_playback_reader(self) -> None:
+        if self._playback_reader is not None:
+            self._playback_reader.cancel()
+            await asyncio.gather(self._playback_reader, return_exceptions=True)
+            self._playback_reader = None
+
+    async def _read_during_playback_hold(self) -> None:
+        """Track closure and usage while the old reply is no longer being served."""
+        try:
+            async with self._reader_lock:
+                while self.is_open:
+                    event = await self._receive()
+                    if event["type"] == "session.output_audio.delta":
+                        self._discard_audio(event)
+                    elif event["type"] == "session.input_transcript.delta":
+                        self._track_input_transcript_time(event)
+                    else:
+                        self._account_tail_event(event)
+            self._begin_close()
+        except (OpenAILiveError, OSError, ValueError):
+            self._begin_close("GPT Live stopped during playback hold")
+
     async def start_handoff(self) -> None:
         """Reset per-turn media without resetting the provider or its accounting."""
+        await self._stop_playback_reader()
         if self._silence_task is not None:
             await asyncio.gather(self._silence_task, return_exceptions=True)
             self._silence_task = None
@@ -542,6 +612,8 @@ class OpenAILiveSession:
         self._partial_audio = self._partial_output_sample = b""
         self._quiet_pcm.clear()
         self._input_ended_at = self._last_speech = self._result_due = None
+        self.estimated_playout_end = self.playback_due = None
+        self.completed = False
         self._delegation_due = None
         self._schedule_deadline()
         self._history_finalized = False
@@ -708,6 +780,19 @@ class OpenAILiveSession:
                     reason = "GPT Live did not speak the delegated result in time"
                 elif self._last_speech is None:
                     reason = "GPT Live did not produce speech in time"
+                if (
+                    reason is None and self.estimated_playout_end is not None and self.can_handoff
+                    and (playout_end := self.estimated_playout_end()) is not None
+                ):
+                    now = asyncio.get_running_loop().time()
+                    # shortcut: PCM timing estimates playout until Assist provides a reply-scoped finish signal.
+                    due = min(now + _PLAYBACK_HOLD_LIMIT, self._session_due, playout_end + _PLAYBACK_MARGIN)
+                    if now < due and not self._meter.blocked(continuation=True):
+                        self.playback_due = due
+                        self.completed = True
+                        self.stop_silence()
+                        yield LiveEvent(turn_complete=True)
+                        return
                 self._begin_close(reason, collect_media=reason is None)
                 break
             finally:
@@ -727,9 +812,7 @@ class OpenAILiveSession:
                     self._handoff_input_start = start_ms
                 elif event_type in _MEDIA_EVENTS:
                     if event_type == "session.output_audio.delta":
-                        discarded = base64.b64decode(event["delta"], validate=True)
-                        self._output_pcm_bytes += len(discarded)
-                        self._discarded_output_byte ^= len(discarded) % 2
+                        self._discard_audio(event)
                     continue
             if (
                 self._handoff and event_type in ("session.input_transcript.delta", "session.output_transcript.delta")
@@ -791,6 +874,15 @@ class OpenAILiveSession:
         self.completed = not self._tail_truncated
         yield LiveEvent(turn_complete=True)
 
+    def _discard_audio(self, event: dict[str, Any]) -> None:
+        discarded = base64.b64decode(event["delta"], validate=True)
+        self._output_pcm_bytes += len(discarded)
+        self._discarded_output_byte ^= len(discarded) % 2
+
+    def _track_input_transcript_time(self, event: dict[str, Any]) -> None:
+        if type(end_ms := event.get("end_ms")) is int:
+            self._input_transcript_end = max(self._input_transcript_end, end_ms)
+
     def _media_event(self, event: dict[str, Any]) -> LiveEvent | None:
         if event["type"] == "session.output_audio.delta":
             audio = base64.b64decode(event["delta"], validate=True)
@@ -817,8 +909,7 @@ class OpenAILiveSession:
                 self._quiet_pcm.clear()
             return LiveEvent(audio=audio)
         if event["type"] == "session.input_transcript.delta":
-            if type(end_ms := event.get("end_ms")) is int:
-                self._input_transcript_end = max(self._input_transcript_end, end_ms)
+            self._track_input_transcript_time(event)
             self.user_text.append(event["delta"])
             return LiveEvent(input_transcript=event["delta"])
         if event["type"] == "session.output_transcript.delta":
@@ -959,6 +1050,14 @@ class OpenAILiveSession:
             self._confirmed_usage = event["type"] == "session.closed"
         self._finalized = event["type"] == "session.closed"
 
+    def _account_tail_event(self, event: dict[str, Any]) -> None:
+        if event["type"] in ("session.usage.updated", "session.closed"):
+            self._track_voice(event)
+        elif event["type"] == "session.delegation.created":
+            self._delegation_created(event["delegation"], closing=True)
+        elif event["type"] == "response.event":
+            self._response_event(event, closing=True)
+
     def _begin_close(
         self, reason: str | None = None, *, collect_media: bool = False
     ) -> asyncio.Task[list[LiveEvent]]:
@@ -973,6 +1072,7 @@ class OpenAILiveSession:
     async def _finish(self, collect_media: bool) -> list[LiveEvent]:
         """Drain the socket without waiting for playback to take the final media."""
         try:
+            await self._stop_playback_reader()
             if self._silence_task is not None:
                 self._silence_task.cancel()
                 await asyncio.gather(self._silence_task, return_exceptions=True)
@@ -987,13 +1087,7 @@ class OpenAILiveSession:
                     await self._ws.send_json({"type": "session.close"})
                     while not self._finalized and loop.time() < due:
                         event = await self._receive(ignore_error=True)
-                        if event["type"] in ("session.usage.updated", "session.closed"):
-                            self._track_voice(event)
-                        elif event["type"] == "session.delegation.created":
-                            self._delegation_created(event["delegation"], closing=True)
-                        elif event["type"] == "response.event":
-                            self._response_event(event, closing=True)
-                        elif collect_media and event["type"] in _MEDIA_EVENTS:
+                        if collect_media and event["type"] in _MEDIA_EVENTS:
                             remaining_media -= 128 + len(event["delta"].encode())
                             if remaining_media < 0:
                                 # shortcut: cap the tail; revisit if normal finalization reaches it.
@@ -1002,6 +1096,8 @@ class OpenAILiveSession:
                                 collect_media = False
                             elif media := self._media_event(event):
                                 tail.append(media)
+                        else:
+                            self._account_tail_event(event)
             except (TimeoutError, OpenAILiveError, OSError):
                 _LOGGER.debug("GPT Live did not confirm session finalization", exc_info=True)
             return tail

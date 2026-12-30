@@ -26,6 +26,7 @@ import pytest
 from gemini_live import async_setup_entry, async_unload_entry
 from gemini_live.config_flow import _provider_schema
 from gemini_live.const import (
+    CONF_KEEP_SESSION_DURING_PLAYBACK,
     DOMAIN,
     GEMINI_SESSION_MANAGER_KEY,
     OPENAI_SYSTEM_INSTRUCTION,
@@ -135,9 +136,14 @@ def test_provider_forms_keep_live_and_realtime_distinct():
     assert live["backend_model"] == "gpt-6-luna"
     assert live["speech_eagerness"] == "medium"
     assert not live["web_search"]
+    assert live[CONF_KEEP_SESSION_DURING_PLAYBACK] is True
+    assert _provider_schema(PROVIDER_OPENAI_LIVE)({
+        "api_key": "key", CONF_KEEP_SESSION_DURING_PLAYBACK: False,
+    })[CONF_KEEP_SESSION_DURING_PLAYBACK] is False
     assert "support_barge_in" not in live
     realtime = _provider_schema(PROVIDER_OPENAI)({"api_key": "key"})
     assert realtime["model"].startswith("gpt-realtime")
+    assert CONF_KEEP_SESSION_DURING_PLAYBACK not in realtime
     assert "backend_model" not in realtime
 
 
@@ -537,6 +543,7 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
     hass, entity, manager, turns = _voice_pipeline(
         client, monkeypatch, follow_up_only_after_question=True,
         follow_up_timeout=follow_up_timeout, transcribe=transcribe_output,
+        keep_session_during_playback=False,
     )
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
@@ -744,7 +751,7 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
     first, second = LiveSocket(), LiveSocket()
     client, _ = _client(first, second)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, keep_session_during_playback=False)
     result = _start_voice(entity)
     try:
         await asyncio.wait_for(first.started.wait(), 1)
@@ -770,6 +777,98 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "outcome", [
+        "reuse", "off", "expiry", "wav-eof", "remote-close", "unload",
+        "hard-deadline", "silent-wake", "cut", "retired", "budget",
+    ],
+)
+async def test_playback_hold_finishes_assist_before_closing_socket(monkeypatch, outcome):
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
+    monkeypatch.setattr("gemini_live.openai_live._PLAYBACK_HOLD_LIMIT", 0.4)
+    if outcome == "hard-deadline":
+        monkeypatch.setattr("gemini_live.runtime.TURN_SCOPED_SESSION_TIMEOUT", 0.25)
+    if outcome == "cut":
+        monkeypatch.setattr("gemini_live.openai_live._ABORT_HANDOFF_LIMIT", 0.15)
+    ws = LiveSocket(final_seconds=8)
+    client, http = _client(ws, budget={"limit_day_tokens": 7} if outcome == "budget" else None)
+    config = {CONF_KEEP_SESSION_DURING_PLAYBACK: False} if outcome == "off" else {}
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, **config)
+    scope = voice_history_key("chat", "kitchen", None)
+    try:
+        async with asyncio.timeout(3):
+            first = _start_voice(entity)
+            await ws.started.wait()
+            if outcome == "retired":
+                manager.retire_session("chat")
+            elif outcome == "budget":
+                client.meter.add(tokens=7)
+            ws.push("session.input_transcript.delta", delta="First", start_ms=100, end_ms=300)
+            ws.push("session.output_audio.delta", delta=AUDIO)
+            old = turns.take_voice_turn("chat", (await first).text)
+            # The producer and Intent transcript finish even without a WAV reader.
+            await hass.background_tasks[-1]
+            assert [chunk async for chunk in old.assistant_text_stream.async_chunks()]
+            if outcome in ("off", "retired", "budget"):
+                assert ws.close_sent.is_set()
+            else:
+                held = manager._scope_turns[scope]
+                assert held.task.done() and held.held is not None
+                assert 0 < held.expires.when() - asyncio.get_running_loop().time() <= 0.4
+                if outcome == "hard-deadline":
+                    assert held.expires.when() == held.session._session_due
+                assert not ws.close_sent.is_set()
+            if outcome == "reuse":
+                async with contextlib.aclosing(old.audio.async_chunks()) as old_reader:
+                    assert await anext(old_reader) == PCM
+                    second = _start_voice(entity)
+                    while not held.session._handoff_mic_sent or not held.session._handoff:
+                        await asyncio.sleep(0)
+                assert not ws.close_sent.is_set()  # A stale reader cannot close the adopted socket.
+                ws.push("session.input_transcript.delta", delta="Second", start_ms=800, end_ms=1000)
+                ws.push("session.output_audio.delta", delta=AUDIO)
+                assert (await second).text == "Second"
+                await hass.background_tasks[-1]
+            elif outcome == "wav-eof":
+                assert [chunk async for chunk in old.audio.async_chunks()] == [PCM]
+                assert not ws.close_sent.is_set()
+            elif outcome == "expiry":
+                terminal = {"type": "response.completed", "response": {
+                    "id": "late-backend", "usage": {"total_tokens": 3},
+                }}
+                ws.push("response.event", event=terminal)
+                ws.trailing.append(("response.event", {"event": terminal}))
+                while client.meter.snapshot().get("day_tokens", 0) != 3:
+                    await asyncio.sleep(0)
+                assert not ws.close_sent.is_set()
+            elif outcome == "silent-wake":
+                mic = MicStream()
+                mic.put(bytes(len(PCM)))
+                mic.close()
+                await entity.async_process_audio_stream(_metadata(), mic.chunks())
+            elif outcome == "cut":
+                deadline = held.expires.when()
+                old.on_cancel(asyncio.CancelledError())
+                assert held.expires.when() < deadline
+                assert 0 < held.expires.when() - asyncio.get_running_loop().time() <= 0.15
+                assert [chunk async for chunk in old.audio.async_chunks()] == []
+            elif outcome == "remote-close":
+                ws.push("session.closed", reason="remote_hangup", usage={"seconds": 8})
+                await asyncio.wait_for(ws.transport_closed.wait(), 0.2)
+                assert not ws.close_sent.is_set()
+            elif outcome == "unload":
+                await manager.async_close_all()
+            await ws.transport_closed.wait()
+            assert http.ws_connect.await_count == 1
+            assert client.meter.snapshot()["day_voice_seconds"] == 8
+            if outcome == "expiry":
+                assert client.meter.snapshot()["day_tokens"] == 3
+    finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        turns.clear()
+
+
+@pytest.mark.parametrize(
     "boundary", ["mid-input", "stt-abort", "settled-abort", "generating", "playing"],
 )
 async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypatch, boundary):
@@ -779,7 +878,9 @@ async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypa
     first = LiveSocket(final_seconds=5 if settled else None)
     second = LiveSocket(final_seconds=7)
     client, _ = _client(first, second)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, llm_hass_api=["assist"], keep_session_during_playback=False,
+    )
     monkeypatch.setattr("gemini_live.stt.active_pipeline_context", active_pipeline_context)
     call = AsyncMock(return_value={"success": True})
     api = SimpleNamespace(tools=[], api_prompt="", custom_serializer=None, async_call_tool=call)
@@ -1119,7 +1220,9 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.035)
     ws = LiveSocket()
     client, _ = _client(ws, response_timeout=0.25)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, response_timeout=0.25)
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, response_timeout=0.25, keep_session_during_playback=False,
+    )
     result = _start_voice(entity)
     try:
         await asyncio.wait_for(ws.started.wait(), 1)
@@ -1148,7 +1251,7 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
 async def test_assist_wav_keeps_speech_after_a_slow_pause(monkeypatch, quiet_pcm):
     ws = LiveSocket()
     client, _ = _client(ws)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, keep_session_during_playback=False)
     playback = GPTLiveTTS(entity.entry)
     playback.hass = hass
     playback._attr_name = "GPT Live"
@@ -1225,7 +1328,7 @@ async def test_assist_streams_progress_while_a_tool_is_pending(monkeypatch, rate
     ]
     client, _ = _client(ws)
     hass, entity, manager, turns = _voice_pipeline(
-        client, monkeypatch, transcribe=False, llm_hass_api=["assist"],
+        client, monkeypatch, transcribe=False, llm_hass_api=["assist"], keep_session_during_playback=False,
     )
     tool_started = asyncio.Event()
     release_tool = asyncio.Event()
@@ -1593,7 +1696,9 @@ async def test_stt_playback_backpressure_does_not_discard_queued_tool_or_history
 
     ws = BackpressuredSocket()
     client, _ = _client(ws)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, llm_hass_api=["assist"], keep_session_during_playback=False,
+    )
     call = AsyncMock(return_value={"success": True})
     tool = SimpleNamespace(name="HassTurnOn", description="Turn on a light", parameters=SimpleNamespace(schema={}))
     api = SimpleNamespace(tools=[tool], api_prompt="", custom_serializer=None, async_call_tool=call)
@@ -1638,7 +1743,9 @@ async def test_stt_delegation_has_its_own_deadline_and_quiet_does_not_finish_it(
     monkeypatch.setattr("gemini_live.openai_live._DELEGATION_TIMEOUT", 0.22)
     ws = LiveSocket()
     client, _ = _client(ws, response_timeout=0.03)
-    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, response_timeout=0.03)
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, response_timeout=0.03, keep_session_during_playback=False,
+    )
     result = _start_voice(entity)
     try:
         await asyncio.wait_for(ws.started.wait(), 1)

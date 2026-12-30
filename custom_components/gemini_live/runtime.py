@@ -68,6 +68,7 @@ class AudioStream:
         on_cancel: Callable[[], None] | None = None,
         max_buffer_bytes: int = AUDIO_STREAM_MAX_BUFFER_BYTES,
         pause_before_consumer: bool = True,
+        estimate_playout: bool = False,
     ) -> None:
         """Initialize an audio stream."""
         self._queue: asyncio.Queue[tuple[bytes, int | None] | None] = asyncio.Queue()
@@ -76,6 +77,8 @@ class AudioStream:
         self._on_cancel = on_cancel
         self._max_buffer_bytes = max(1, max_buffer_bytes)
         self._buffered_bytes = 0
+        self._estimate_playout = estimate_playout
+        self._estimated_end = 0.0
         # With a streamed transcript, Home Assistant only starts the TTS stage
         # (the consumer) once enough text has arrived. Pausing the producer
         # before then would stop that text from ever arriving, so such streams
@@ -114,14 +117,14 @@ class AudioStream:
             self._queue.put_nowait(None)
             self._can_produce.set()
 
-    def interrupt(self) -> None:
+    def interrupt(self, *, discard_finished: bool = False) -> None:
         """Discard queued audio without ending the stream.
 
         Removes PCM that Home Assistant has not consumed yet so a replacement
-        response can follow in the same stream. Unlike finish() this keeps the
-        stream open and does not trigger the cancellation callback.
+        response can follow in the same stream. It doesn't change whether the
+        stream is finished or trigger the cancellation callback.
         """
-        if self._finished:
+        if self._finished and not discard_finished:
             return
 
         self.sample_rate = None
@@ -139,6 +142,8 @@ class AudioStream:
                 discarded_chunks += 1
                 discarded_bytes += len(chunk[0])
         self._buffered_bytes = 0
+        if self._finished:
+            self._queue.put_nowait(None)
         self._can_produce.set()
         if discarded_chunks:
             _LOGGER.debug(
@@ -156,6 +161,12 @@ class AudioStream:
 
         return unsubscribe
 
+    def estimated_playout_end(self) -> float:
+        """Estimate playout from native PCM delivered to or queued for HA."""
+        if self._buffered_bytes and self.sample_rate:
+            return max(monotonic(), self._estimated_end) + self._buffered_bytes / (2 * self.sample_rate)
+        return self._estimated_end
+
     async def async_chunks(self, output_rate: int | None = None) -> AsyncGenerator[bytes]:
         """Convert native PCM only once the consumer knows its playback rate."""
         converter = PCMStreamResampler(output_rate) if output_rate else None
@@ -166,6 +177,8 @@ class AudioStream:
             while (item := await self._queue.get()) is not None:
                 chunk, rate = item
                 self._buffered_bytes -= len(chunk)
+                if self._estimate_playout and rate:
+                    self._estimated_end = max(monotonic(), self._estimated_end) + len(chunk) / (2 * rate)
                 if self._buffered_bytes < self._max_buffer_bytes:
                     self._can_produce.set()
                 if converter:

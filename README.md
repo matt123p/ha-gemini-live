@@ -128,9 +128,15 @@ and user can take over a reply that's still being generated. After an eligible
 satellite voice turn is cancelled, GPT Live stops sending its reply and can keep
 the connection open for up to three seconds for matching new speech, even if
 Home Assistant did not label the cancellation as a satellite abort.
-Already-generated playback cuts start a fresh turn. Assist discards audio it
-has not handed off yet; audio already sent to the satellite is up to its player.
-GPT Live does not label primary WebSocket audio by turn.
+**Keep session during playback** is on by default. After the reply goes quiet,
+Assist finishes the reply and estimates remaining playback from its PCM, with a
+one-second margin and a 15-second cap on the extra hold. Hassmic does not report
+a reply-specific playback endpoint, so a late interruption can still require a
+new connection. Turn this off to close at the end of generation and avoid the
+extra active-audio charges (up to about $0.0125 at $0.05/min, before any provider
+rounding). Assist can discard audio it has not handed off yet; audio already sent
+to the satellite is up to its player. GPT Live does not label primary WebSocket
+audio by turn.
 
 For the earliest spoken progress on satellites that fetch streaming TTS, leave
 **Transcribe replies** off. With transcripts enabled, Assist can wait for more

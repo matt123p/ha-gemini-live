@@ -26,6 +26,7 @@
           "backend_instructions": "後端指示",
           "speech_eagerness": "回覆時機",
           "web_search": "網頁搜尋",
+          "keep_session_during_playback": "播放期間保持工作階段",
           "follow_up_timeout": "後續聆聽逾時（0 為停用）",
           "context_expiry": "本機上下文有效期（0 為停用）",
           "speech_language": "語音語言 / 地區",
@@ -47,6 +48,7 @@
           "transcribe_elevenlabs": "轉錄 ElevenLabs"
         },
         "data_description": {
+          "keep_session_during_playback": "在預估的衛星裝置播放期間保持連線，讓中斷時能重用工作階段，最多延長 15 秒，可能增加費用。關閉後在生成結束時中斷連線。",
           "aws_access_key_id": "請使用有權呼叫所選 Bedrock 模型的 IAM 身分。音訊、文字、Home Assistant 工具架構和工具結果都會傳送到 Bedrock。",
           "aws_session_token": "使用臨時 AWS 憑證時請提供工作階段權杖。",
           "aws_region": "請選擇您的 AWS 帳戶可存取所選 Nova Sonic 模型的區域。",
@@ -90,6 +92,7 @@
           "backend_instructions": "後端指示",
           "speech_eagerness": "回覆時機",
           "web_search": "網頁搜尋",
+          "keep_session_during_playback": "播放期間保持工作階段",
           "follow_up_timeout": "後續聆聽逾時（0 為停用）",
           "context_expiry": "本機上下文有效期（0 為停用）",
           "speech_language": "語音語言 / 地區",
@@ -111,6 +114,7 @@
           "transcribe_elevenlabs": "轉錄 ElevenLabs"
         },
         "data_description": {
+          "keep_session_during_playback": "在預估的衛星裝置播放期間保持連線，讓中斷時能重用工作階段，最多延長 15 秒，可能增加費用。關閉後在生成結束時中斷連線。",
           "aws_access_key_id": "請使用有權呼叫所選 Bedrock 模型的 IAM 身分。音訊、文字、Home Assistant 工具架構和工具結果都會傳送到 Bedrock。",
           "aws_session_token": "使用臨時 AWS 憑證時請提供工作階段權杖。",
           "aws_region": "請選擇您的 AWS 帳戶可存取所選 Nova Sonic 模型的區域。",
@@ -186,6 +190,7 @@
           "backend_instructions": "後端指示",
           "speech_eagerness": "回覆時機",
           "web_search": "網頁搜尋",
+          "keep_session_during_playback": "播放期間保持工作階段",
           "follow_up_timeout": "後續聆聽逾時（0 為停用）",
           "context_expiry": "本機上下文有效期（0 為停用）",
           "speech_language": "語音語言 / 地區",
@@ -207,6 +212,7 @@
           "transcribe_elevenlabs": "轉錄 ElevenLabs"
         },
         "data_description": {
+          "keep_session_during_playback": "在預估的衛星裝置播放期間保持連線，讓中斷時能重用工作階段，最多延長 15 秒，可能增加費用。關閉後在生成結束時中斷連線。",
           "aws_access_key_id": "請使用有權呼叫所選 Bedrock 模型的 IAM 身分。音訊、文字、Home Assistant 工具架構和工具結果都會傳送到 Bedrock。",
           "aws_session_token": "使用臨時 AWS 憑證時請提供工作階段權杖。",
           "aws_region": "請選擇您的 AWS 帳戶可存取所選 Nova Sonic 模型的區域。",

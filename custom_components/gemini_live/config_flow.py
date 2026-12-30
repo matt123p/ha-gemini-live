@@ -33,6 +33,7 @@ from .const import (
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_FOLLOW_UP_SENSITIVITY,
     CONF_FOLLOW_UP_TIMEOUT,
+    CONF_KEEP_SESSION_DURING_PLAYBACK,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -75,6 +76,7 @@ from .const import (
     OPENAI_AVAILABLE_VOICES_INFO,
     OPENAI_DEFAULT_MODEL,
     OPENAI_DEFAULT_VOICE,
+    DEFAULT_KEEP_SESSION_DURING_PLAYBACK,
     OPENAI_LIVE_BACKEND_MODEL,
     OPENAI_LIVE_CONTEXT_EXPIRY,
     OPENAI_LIVE_FOLLOW_UP_TIMEOUT,
@@ -574,6 +576,10 @@ def _provider_schema(
             ): _model_selector(["low", "medium", "high"]),
             vol.Optional(
                 CONF_WEB_SEARCH, default=current.get(CONF_WEB_SEARCH, False)
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_KEEP_SESSION_DURING_PLAYBACK,
+                default=current.get(CONF_KEEP_SESSION_DURING_PLAYBACK, DEFAULT_KEEP_SESSION_DURING_PLAYBACK),
             ): selector.BooleanSelector(),
         }
         for key, default, maximum in (

@@ -48,6 +48,7 @@ from .const import (
     CONF_FOLLOW_UP_ONLY_AFTER_QUESTION,
     CONF_FOLLOW_UP_SENSITIVITY,
     CONF_FOLLOW_UP_TIMEOUT,
+    CONF_KEEP_SESSION_DURING_PLAYBACK,
     CONF_MODEL,
     CONF_PROVIDER,
     CONF_RESPONSE_TIMEOUT,
@@ -70,6 +71,7 @@ from .const import (
     DEFAULT_TRANSCRIBE_GPT,
     DEFAULT_ENCOURAGE_WEB_SEARCH,
     DEFAULT_ENABLE_SOUND_RESPONSES,
+    DEFAULT_KEEP_SESSION_DURING_PLAYBACK,
     DEFAULT_FOLLOW_UP_ONLY_AFTER_QUESTION,
     DEFAULT_FOLLOW_UP_SENSITIVITY,
     DEFAULT_SYSTEM_INSTRUCTION,
@@ -936,6 +938,10 @@ class LiveModelSTT(SpeechToTextEntity):
             else OPTIMAL_STREAM_CHUNK_SIZE
         )
         await_turn_completion = only_after_question or self.uses_openai_live
+        retain_during_playback = (
+            self.uses_openai_live and satellite_id is not None and device_id is not None
+            and config.get(CONF_KEEP_SESSION_DURING_PLAYBACK, DEFAULT_KEEP_SESSION_DURING_PLAYBACK)
+        )
         producer = asyncio.current_task()
         playback_stopped = False
 
@@ -944,7 +950,7 @@ class LiveModelSTT(SpeechToTextEntity):
             if playback_stopped:
                 return
             playback_stopped = True
-            response_audio_stream.interrupt()
+            response_audio_stream.interrupt(discard_finished=True)
             response_audio_stream.finish()
 
         def cancel_pipeline(error: asyncio.CancelledError | None = None) -> None:
@@ -966,6 +972,7 @@ class LiveModelSTT(SpeechToTextEntity):
             if self.uses_openai_live and producer is not None
             else lambda: session_manager.cancel_conversation(self.hass, conversation_id),
             pause_before_consumer=not (transcribe_output or await_turn_completion),
+            estimate_playout=retain_during_playback,
         )
         response_text_stream = TextStream() if transcribe_output else None
 
@@ -1064,8 +1071,12 @@ class LiveModelSTT(SpeechToTextEntity):
             conversation_id,
             client,
             live_config,
-            **({"stop_playback": stop_playback, "trace_id": turn_id, "satellite_id": satellite_id}
-               if self.uses_openai_live else {}),
+            **({
+                "stop_playback": stop_playback, "trace_id": turn_id, "satellite_id": satellite_id,
+                "estimated_playout_end": (
+                    response_audio_stream.estimated_playout_end if retain_during_playback else None
+                ),
+            } if self.uses_openai_live else {}),
         ) as session:
             _clear_api_issues(self.hass, self.entry, self.integration_domain)
             _LOGGER.warning(

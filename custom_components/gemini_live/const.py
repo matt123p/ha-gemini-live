@@ -23,6 +23,7 @@ CONF_BACKEND_INSTRUCTIONS = "backend_instructions"
 CONF_SPEECH_EAGERNESS = "speech_eagerness"
 CONF_WEB_SEARCH = "web_search"
 CONF_FOLLOW_UP_TIMEOUT = "follow_up_timeout"
+CONF_KEEP_SESSION_DURING_PLAYBACK = "keep_session_during_playback"
 CONF_CONTEXT_EXPIRY = "context_expiry"
 CONF_TRANSCRIBE = "transcribe"
 CONF_AFFECTIVE_DIALOG = "affective_dialog"
@@ -51,6 +52,7 @@ OPENAI_LIVE_MODEL = "gpt-live-1.2"
 OPENAI_LIVE_BACKEND_MODEL = "gpt-6-luna"
 OPENAI_LIVE_FOLLOW_UP_TIMEOUT = 9
 OPENAI_LIVE_CONTEXT_EXPIRY = 900
+DEFAULT_KEEP_SESSION_DURING_PLAYBACK = True
 OPENAI_LIVE_VOICES = (
     "marin", "yomna", "nader", "pearl", "quartz", "ripple", "halo", "vesper",
     "aabha", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon",
