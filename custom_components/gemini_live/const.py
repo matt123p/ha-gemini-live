@@ -126,6 +126,14 @@ def qwen_supports_tools(model: str | None) -> bool:
 
 
 GEMINI_LIVE_TTS_PLACEHOLDER = "-- gemini live --"
+# Text spoken without a live turn (assist_satellite.announce, tts.speak) is
+# read out by a short dedicated Gemini Live session in the configured voice.
+ANNOUNCE_SYSTEM_INSTRUCTION = (
+    "You are a text-to-speech voice. Read the user's message aloud exactly as "
+    "written, word for word, in a natural speaking voice. Do not answer it, "
+    "comment on it, add greetings, or change any words."
+)
+ANNOUNCE_TIMEOUT_SECONDS = 30
 DEFAULT_SYSTEM_INSTRUCTION = (
     "You are a helpful, concise voice assistant for the user's smart home, powered by Home Assistant. "
     "Use the available tools to control devices, check states, run scripts, and query sensors. "
