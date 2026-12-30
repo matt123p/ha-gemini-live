@@ -43,8 +43,7 @@ The integration deliberately bends that arrangement:
 3. The conversation entity passes a provider-specific, per-turn placeholder through
    Home Assistant. The unique ID prevents Home Assistant's
    persistent TTS cache from replaying audio from an earlier turn.
-4. The matching TTS entity doesn't actually perform Text-to-speech but instead
-   streams the native audio directly from the live model.
+4. The matching TTS entity streams the native audio from that live turn.
 
 This design avoids sending the request through separate STT, LLM, and TTS cloud
 calls.
@@ -254,7 +253,7 @@ Gemini Live can be used side-by-side with the official integration.
 | Home control | Calls the Home Assistant Assist LLM API tools | Can control Home Assistant through configured LLM APIs |
 | Barge-in | Experimental; supported with the required Home Assistant Core interrupt path and a compatible full-duplex satellite | Not provided by the integration |
 | Typed conversation | Supported (but not recommended - use the offical Gemini integration instead) | Supported |
-| Standalone TTS | Not supported - Use the offical Gemini integration instead | Supported with `tts.speak`, including voice options |
+| Standalone TTS | Optional for Gemini Live, off by default | Supported with `tts.speak`, including voice options |
 | Image/PDF analysis | Not supported - Use the offical Gemini integration instead | Supported by the `generate_content` action |
 | Google Search option | Native Live API Search grounding, enabled per entry | Google Search support for its configured conversation models |
 | Model stability | Includes stable Gemini 3.8 Live models and legacy preview models | Offers the models and settings supported by Home Assistant Core |
@@ -397,6 +396,7 @@ upgrade to the latest version.
 | Google Search grounding | Gemini only. Gives the Live model access to Google's built-in Search tool for current or verifiable web information. Optional and disabled by default. Search use may add Gemini API charges. |
 | Thinking level | Gemini Live 1 and Gemini 4 Live offer **Minimal** (the fast default), **Low**, **Medium**, and **High**. For Gemini 3.8, select **Gemini 3.8 Live Extended Thinking** to use **Low** (default), **Medium**, or **High**. Higher levels may increase latency and cost. |
 | Encourage web search | OpenAI only. Encourages the model to use an exposed search-like Assist tool. This is a prompt hint, not Gemini Search grounding. Disabled by default. |
+| Enable text-to-speech announcements | Gemini only, off by default. In **Model settings**, enable this to read `assist_satellite.announce`, the opening message of `assist_satellite.start_conversation`, and `tts.speak` in the configured voice. Each uncached request sends the text to Google, counts toward usage budgets and may incur charges. Failed requests report an error so Home Assistant can retry the same text later. Live replies work with either setting. |
 | Support barge-in | Experimental: keeps microphone audio streaming while the live model is speaking so the user can interrupt a response. Requires the Home Assistant Core interrupt path and a compatible full-duplex voice client or satellite. Disabled by default. |
 | Response inactivity timeout | Closes and discards a live provider session after 15–120 seconds without response activity for voice or typed requests. Defaults to 60 seconds. Existing saved values are preserved. This does not change Home Assistant's external-VAD listening timeout. |
 
@@ -612,9 +612,10 @@ installation errors.
 
 ### The Pipeline Returns Silence
 
-Confirm that Gemini Live is selected for all three pipeline stages. The TTS
-entity only plays audio cached by the Gemini Live STT/conversation turn. Also
-check that your account can access the selected Live model.
+Confirm that Gemini Live is selected for all three pipeline stages. Check that
+your account can access the selected Live model. For standalone messages, turn on
+**Enable text-to-speech announcements** in **Model settings** and check your
+usage budget.
 
 ### Gemini Answers But Cannot Control Devices
 

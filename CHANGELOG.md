@@ -4,6 +4,12 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+- Gemini Live can now read announcements and standalone TTS messages in the
+  configured voice. Turn on **Enable text-to-speech announcements** under
+  **Model settings** to use it. This is off by default. Thanks to
+  [@oerlich](https://github.com/oerlich) for
+  [PR #35](https://github.com/matt123p/ha-gemini-live/pull/35).
+
 ## 1.0.15
 
 ### Clearer speech at the satellite’s playback rate

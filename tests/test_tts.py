@@ -2,23 +2,30 @@
 
 import asyncio
 import io
+import wave
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
-import wave
 
 import pytest
-from homeassistant.components.tts import ATTR_PREFERRED_FORMAT, SpeechManager
+from homeassistant.components.tts import ATTR_PREFERRED_FORMAT, SpeechManager, TTSCache
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.gemini_live.const import (
+    CONF_ENABLE_ANNOUNCEMENTS,
+    CONF_PROVIDER,
     CONF_SUPPORT_BARGE_IN,
     DOMAIN,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
+    PROVIDER_PERSONAPLEX,
 )
-from custom_components.gemini_live.runtime import AudioStream, LiveSessionManager, TurnStore
+from custom_components.gemini_live.runtime import (
+    AudioStream,
+    LiveSessionManager,
+    TurnStore,
+)
 from custom_components.gemini_live.tts import GeminiLiveTTS
 from custom_components.gemini_live.utils import (
     PCMStreamResampler,
@@ -392,6 +399,7 @@ class _FakeAnnounceClient:
 
 def _announce_tts(monkeypatch, client, *, barge_in=False, options=None, meter=None):
     entity = _make_tts(barge_in=barge_in, audio=AudioStream())
+    entity.entry.options[CONF_ENABLE_ANNOUNCEMENTS] = True
     entity.entry.options.update(options or {})
     entry_data = entity.hass.data[DOMAIN][entity.entry.entry_id]
     entry_data[GEMINI_TURN_STORE_KEY] = TurnStore()
@@ -494,14 +502,83 @@ async def test_placeholder_without_audio_stays_silent(monkeypatch):
     assert chunks == [entity._get_dummy_wav()]
 
 
-@pytest.mark.asyncio
-async def test_announcement_failure_falls_back_to_silence(monkeypatch):
-    """A provider error never breaks the pipeline."""
+@pytest.mark.parametrize("provider", [None, PROVIDER_PERSONAPLEX, "unknown"])
+async def test_announcement_requires_opted_in_gemini(monkeypatch, provider):
+    entity = _announce_tts(monkeypatch, _FakeAnnounceClient([]))
+    enabled_options = entity.default_options
+    if provider is None:
+        del entity.entry.options[CONF_ENABLE_ANNOUNCEMENTS]
+    else:
+        entity.entry.data[CONF_PROVIDER] = provider
+    create = Mock(side_effect=AssertionError("Unexpected Gemini client"))
+    monkeypatch.setattr(entity, "_async_create_client", create)
+    assert entity.default_options != enabled_options
+    assert await entity.async_get_tts_audio("Hello", "en") == ("wav", entity._get_dummy_wav())
+    response = await entity.async_stream_tts_audio(
+        SimpleNamespace(message_gen=_text_gen("Hello"), options={})
+    )
+    assert [chunk async for chunk in response.data_gen] == [entity._get_dummy_wav()]
+    create.assert_not_called()
+
+
+async def test_announcement_failure_is_evicted_and_retried(monkeypatch):
+    from custom_components.gemini_live.live import LiveEvent
+
     client = _FakeAnnounceClient([], fail=True)
     entity = _announce_tts(monkeypatch, client)
-    extension, data = await entity.async_get_tts_audio("Hello", "en")
-    assert extension == "wav"
-    assert data == entity._get_dummy_wav()
+    with pytest.raises(HomeAssistantError):
+        await entity.async_get_tts_audio("Hello", "en")
+
+    async def load():
+        response = await entity.async_stream_tts_audio(
+            SimpleNamespace(message_gen=_text_gen("Hello"), options={})
+        )
+        cache = TTSCache("hello", "wav", response.data_gen)
+        manager = SimpleNamespace(mem_cache={"hello": cache})
+        await SpeechManager._load_data_into_cache(
+            manager, cache, entity, "Hello", False, "en", {}
+        )
+        return manager.mem_cache
+
+    assert not await load()
+    client.fail = False
+    client.events = [LiveEvent(turn_complete=True)]
+    assert not await load()
+    client.events = [LiveEvent(audio=bytes(4800))]
+    assert not await load()
+    client.events.append(LiveEvent(turn_complete=True))
+    assert "hello" in await load()
+
+
+async def test_stalled_announcement_times_out_and_closes(monkeypatch):
+    async def stalled_receive(self):
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(_FakeAnnounceSession, "receive", stalled_receive)
+    monkeypatch.setattr("custom_components.gemini_live.tts.ANNOUNCE_TIMEOUT_SECONDS", 0.05)
+    client = _FakeAnnounceClient([])
+    entity = _announce_tts(monkeypatch, client)
+    with pytest.raises(HomeAssistantError) as error:
+        await entity.async_get_tts_audio("Hello", "en")
+    assert isinstance(error.value.__cause__, TimeoutError)
+    assert client.closed == 1
+
+
+async def test_slow_playback_does_not_cancel_consumer(monkeypatch):
+    from custom_components.gemini_live.live import LiveEvent
+
+    monkeypatch.setattr("custom_components.gemini_live.tts.ANNOUNCE_TIMEOUT_SECONDS", 0.05)
+    client = _FakeAnnounceClient([LiveEvent(audio=bytes(4800)), LiveEvent(turn_complete=True)])
+    entity = _announce_tts(monkeypatch, client)
+    response = await entity.async_stream_tts_audio(
+        SimpleNamespace(message_gen=_text_gen("Hello"), options={})
+    )
+    await anext(response.data_gen)
+    assert await anext(response.data_gen) == bytes(4800)
+    await asyncio.sleep(0.1)
+    assert await anext(response.data_gen, None) is None
+    assert client.closed == 1
 
 
 @pytest.mark.asyncio
@@ -535,7 +612,7 @@ def _usage_meter(monkeypatch, **limits):
 
 @pytest.mark.asyncio
 async def test_announcements_count_towards_usage_and_respect_budgets(monkeypatch):
-    """An announcement is one metered request; over budget it is silent."""
+    """An announcement is one metered request; over budget it fails without caching."""
     from custom_components.gemini_live.live import LiveEvent
 
     pcm = b"\x10\x00" * 2400
@@ -556,8 +633,8 @@ async def test_announcements_count_towards_usage_and_respect_budgets(monkeypatch
     assert values["day_requests"] == values["day_connections"] == 1
     assert values["day_tokens"] == 42
 
-    # The limit is used up: no connection is opened and silence is played.
-    assert await speak() == streaming_wav_header(24000) + b"\x00" * 48000
+    with pytest.raises(HomeAssistantError):
+        await speak()
     assert len(client.configs) == 1
     assert usage.snapshot()["day_requests"] == 1
 

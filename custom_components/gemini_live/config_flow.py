@@ -19,6 +19,7 @@ from .const import (
     AVAILABLE_VOICES_INFO,
     CONF_AFFECTIVE_DIALOG,
     CONF_API_KEY,
+    CONF_ENABLE_ANNOUNCEMENTS,
     CONF_AWS_ACCESS_KEY_ID,
     CONF_AWS_REGION,
     CONF_AWS_SECRET_ACCESS_KEY,
@@ -523,6 +524,13 @@ def _provider_schema(
                     CONF_ENCOURAGE_WEB_SEARCH,
                     DEFAULT_ENCOURAGE_WEB_SEARCH,
                 ),
+            )
+        ] = selector.BooleanSelector()
+    if is_gemini:
+        fields[
+            vol.Optional(
+                CONF_ENABLE_ANNOUNCEMENTS,
+                default=current.get(CONF_ENABLE_ANNOUNCEMENTS, False),
             )
         ] = selector.BooleanSelector()
     if not is_personaplex and not is_elevenlabs and supports_tts_interruption():

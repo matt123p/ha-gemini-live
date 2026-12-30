@@ -18,6 +18,7 @@ from gemini_live.const import (
     CONF_FOLLOW_UP_SENSITIVITY,
     CONF_AFFECTIVE_DIALOG,
     CONF_API_KEY,
+    CONF_ENABLE_ANNOUNCEMENTS,
     CONF_MODEL,
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
@@ -64,6 +65,18 @@ def test_gemini_models_use_dropdown_and_include_extended_thinking() -> None:
     assert GEMINI_LIVE_1_MODEL in _available_models(schema)
     assert GEMINI_4_LIVE_MODEL in _available_models(schema)
     assert "gemini-3.8-live-extended-thinking" in _available_models(schema)
+
+
+def test_announcements_are_opt_in_for_gemini_only() -> None:
+    values = {
+        CONF_API_KEY: "key",
+        CONF_MODEL: "gemini-3.8-live",
+        CONF_VOICE: _VALID_VOICE[PROVIDER_GEMINI],
+    }
+    assert _provider_schema(PROVIDER_GEMINI)(values)[CONF_ENABLE_ANNOUNCEMENTS] is False
+    enabled = _provider_schema(PROVIDER_GEMINI, {CONF_ENABLE_ANNOUNCEMENTS: True})
+    assert enabled(values)[CONF_ENABLE_ANNOUNCEMENTS] is True
+    assert CONF_ENABLE_ANNOUNCEMENTS not in _provider_schema(PROVIDER_OPENAI).schema
 
 
 def test_search_grounding_is_a_gemini_preference() -> None:

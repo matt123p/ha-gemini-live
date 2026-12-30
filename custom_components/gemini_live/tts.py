@@ -3,11 +3,11 @@
 import asyncio
 import io
 import logging
+import wave
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, suppress
+from contextlib import AsyncExitStack, aclosing, suppress
 from typing import Any
 from uuid import uuid4
-import wave
 
 from homeassistant.components.tts import (
     ATTR_PREFERRED_FORMAT,
@@ -29,31 +29,32 @@ from .const import (
     ANNOUNCE_SYSTEM_INSTRUCTION,
     ANNOUNCE_TIMEOUT_SECONDS,
     CONF_API_KEY,
+    CONF_ENABLE_ANNOUNCEMENTS,
     CONF_MODEL,
+    CONF_PROVIDER,
     CONF_SPEECH_LANGUAGE,
+    CONF_SUPPORT_BARGE_IN,
     CONF_THINKING_LEVEL,
     CONF_USE_EXTENDED_VOICES,
     CONF_VOICE,
     DEFAULT_MODEL,
     DEFAULT_THINKING_LEVEL,
     DEFAULT_VOICE,
+    DOMAIN,
+    ELEVENLABS_SUPPORTED_LANGUAGES,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
+    GEMINI_TURN_STORE_KEY,
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
-    CONF_PROVIDER,
-    CONF_SUPPORT_BARGE_IN,
-    DOMAIN,
-    GEMINI_TURN_STORE_KEY,
+    NOVA_SUPPORTED_LANGUAGES,
+    PROVIDER_ELEVENLABS,
     PROVIDER_GEMINI,
+    PROVIDER_NOVA,
     PROVIDER_OPENAI,
     PROVIDER_QWEN,
     PROVIDER_QWEN_CN,
-    PROVIDER_NOVA,
-    PROVIDER_ELEVENLABS,
-    ELEVENLABS_SUPPORTED_LANGUAGES,
     QWEN_SUPPORTED_LANGUAGES,
-    NOVA_SUPPORTED_LANGUAGES,
     SUPPORTED_LANGUAGES,
 )
 from .device import entry_device_info
@@ -110,15 +111,9 @@ async def async_setup_entry(
 class GeminiLiveTTS(TextToSpeechEntity):
     """Gemini Live TTS Entity.
 
-    This entity does NOT synthesise audio itself. Instead, it retrieves or
-    streams the native audio from the Gemini Live turn handled by the STT
-    stage of the same pipeline run.
-
-    The conversation text is always delivered via the
-    `gemini_live_conversation_entry` event fired by conversation.py. Text that
-    has no live turn behind it (announcements, ``tts.speak``) is read out by a
-    short dedicated Gemini Live session in the configured voice. If that is not
-    possible, a short silence lets the pipeline complete cleanly.
+    Live replies use the native audio from the same pipeline turn. With
+    announcements enabled, Gemini reads standalone text in a separate session.
+    Disabled entries and missing live placeholders retain the silent fallback.
     """
 
     # Only the Gemini provider can read arbitrary text; the other realtime
@@ -176,8 +171,21 @@ class GeminiLiveTTS(TextToSpeechEntity):
 
     @property
     def default_options(self) -> dict[str, Any]:
-        """Use the native WAV format for interruptible playback."""
-        return {ATTR_PREFERRED_FORMAT: "wav"} if self._support_barge_in else {}
+        """Keep cached announcements separate from disabled-mode silence."""
+        options = {ATTR_PREFERRED_FORMAT: "wav"} if self._support_barge_in else {}
+        if self._announcements_enabled:
+            options[CONF_ENABLE_ANNOUNCEMENTS] = "enabled"
+        return options
+
+    @property
+    def _announcements_enabled(self) -> bool:
+        """Only an opted-in Gemini entry may send standalone text to Google."""
+        config = {**self.entry.data, **self.entry.options}
+        return (
+            self.can_synthesize_text
+            and config.get(CONF_PROVIDER, PROVIDER_GEMINI) == PROVIDER_GEMINI
+            and config.get(CONF_ENABLE_ANNOUNCEMENTS) is True
+        )
 
     async def async_get_tts_audio(
         self,
@@ -196,11 +204,10 @@ class GeminiLiveTTS(TextToSpeechEntity):
         if isinstance(audio, bytes):
             return "wav", _playback_wav(audio, _preferred_rate(options or {}))
 
-        if self._should_synthesize(message):
+        if audio is None and self._should_synthesize(message):
             rate = _preferred_rate(options or {}) or self._default_synthesis_rate
             chunks = [chunk async for chunk in self._async_synthesize(message, rate)]
-            if chunks:
-                return "wav", pcm_to_wav(b"".join(chunks), rate)
+            return "wav", pcm_to_wav(b"".join(chunks), rate)
 
         _LOGGER.debug(
             "TTS: No cached audio found; returning silence so the pipeline can finish."
@@ -280,15 +287,12 @@ class GeminiLiveTTS(TextToSpeechEntity):
                 return
             if audio is None and self._should_synthesize(message):
                 rate = preferred_rate or self._default_synthesis_rate
-                yield streaming_wav_header(rate)
-                spoken = False
                 async with aclosing(self._async_synthesize(message, rate)) as chunks:
+                    first = await anext(chunks)
+                    yield streaming_wav_header(rate)
+                    yield first
                     async for chunk in chunks:
-                        spoken = True
                         yield chunk
-                if not spoken:
-                    # One second of silence, so playback still starts and ends.
-                    yield b"\x00" * (rate * 2)
                 return
             buffered_audio = _playback_wav(audio or self._get_dummy_wav(), preferred_rate)
             if self._support_barge_in:
@@ -316,14 +320,14 @@ class GeminiLiveTTS(TextToSpeechEntity):
         """Read text aloud only when no live turn produced audio for it."""
         text = (message or "").strip()
         return (
-            self.can_synthesize_text
+            self._announcements_enabled
             and bool(text)
             and not text.startswith(GEMINI_LIVE_TTS_PLACEHOLDER)
         )
 
     async def _async_create_client(self, api_key: str) -> Any:
         """Create the provider client (patched in tests)."""
-        from .gemini import async_create_gemini_client  # noqa: PLC0415
+        from .gemini import async_create_gemini_client
 
         return await async_create_gemini_client(self.hass, api_key)
 
@@ -332,8 +336,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
 
         Opens a short Gemini Live session with the configured model and voice
         and asks it to read the text verbatim. Yields 16-bit mono PCM at
-        ``rate``. Errors are logged and end the stream early, so the
-        pipeline still finishes.
+        ``rate``. Failures must reach Core so it discards incomplete audio.
         """
         config = {**self.entry.data, **self.entry.options}
         model = config.get(CONF_MODEL, DEFAULT_MODEL)
@@ -359,27 +362,38 @@ class GeminiLiveTTS(TextToSpeechEntity):
         session_id = f"announcement-{uuid4().hex}"
         produced = 0
         try:
-            client = await self._async_create_client(config.get(CONF_API_KEY, ""))
-            async with asyncio.timeout(ANNOUNCE_TIMEOUT_SECONDS):
-                async with session_manager.acquire(
-                    session_id, client, live_config
-                ) as session:
-                    # Nothing follows an announcement, so close its connection.
+            async with AsyncExitStack() as stack:
+                async with asyncio.timeout(ANNOUNCE_TIMEOUT_SECONDS):
+                    client = await self._async_create_client(config.get(CONF_API_KEY, ""))
+                    session = await stack.enter_async_context(
+                        session_manager.acquire(session_id, client, live_config)
+                    )
                     session_manager.retire_session(session_id)
                     await session.send_text(message)
-                    async for event in session.receive():
-                        if event.audio:
-                            chunk = resampler.process(event.audio, event.audio_sample_rate)
-                            if chunk:
-                                produced += len(chunk)
-                                yield chunk
-                        if event.turn_complete:
-                            break
+                events = aiter(session.receive())
+                while True:
+                    # Never leave a timeout armed while the caller plays a chunk.
+                    async with asyncio.timeout(ANNOUNCE_TIMEOUT_SECONDS):
+                        event = await anext(events, None)
+                    if event is None:
+                        raise HomeAssistantError("Announcement ended before completion")
+                    if event.audio:
+                        chunk = resampler.process(event.audio, event.audio_sample_rate)
+                        if chunk:
+                            produced += len(chunk)
+                            yield chunk
+                    if event.turn_complete:
+                        break
             if tail := resampler.flush():
                 produced += len(tail)
                 yield tail
-        except Exception as err:  # noqa: BLE001 - announcements must never break the pipeline
-            _LOGGER.warning("TTS: could not read text aloud with Gemini Live: %s", err)
+            if not produced:
+                raise HomeAssistantError("Gemini returned no announcement audio")
+        except HomeAssistantError:
+            raise
+        except Exception as err:
+            # Core evicts failed requests. A silent WAV would be cached as success.
+            raise HomeAssistantError("Gemini announcement failed") from err
         finally:
             session_manager.reset_conversation(session_id)
         _LOGGER.debug("TTS: read text aloud (%d chars, %d audio bytes)", len(message), produced)
