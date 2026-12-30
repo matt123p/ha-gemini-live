@@ -53,7 +53,7 @@ OPENAI_LIVE_MODEL = "gpt-live-1.2"
 OPENAI_LIVE_BACKEND_MODEL = "gpt-6-luna"
 OPENAI_LIVE_FOLLOW_UP_TIMEOUT = 9
 OPENAI_LIVE_CONTEXT_EXPIRY = 900
-DEFAULT_KEEP_SESSION_DURING_PLAYBACK = True
+DEFAULT_KEEP_SESSION_DURING_PLAYBACK = False
 OPENAI_LIVE_VOICES = (
     "marin", "yomna", "nader", "pearl", "quartz", "ripple", "halo", "vesper",
     "aabha", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon",

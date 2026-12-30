@@ -20,6 +20,18 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 - Slow playback no longer triggers the Gemini response timeout. Failed,
   incomplete or over-budget announcements report an error so Home Assistant
   can retry the same message without replaying cached silence.
+- Added **OpenAI GPT Live** alongside GPT Realtime, with native Assist audio,
+  delegated Home Assistant tools, optional web search and separate tracking
+  for voice duration, delegated tokens and tool calls. Thanks to
+  [@protyposis](https://github.com/protyposis) for
+  [PR #37](https://github.com/matt123p/ha-gemini-live/pull/37).
+- GPT Live closes false wakes five seconds after microphone input ends if
+  no speech, reply or delegated work is detected. **Keep session during
+  playback** is off by default. Set **Local context expiry** to zero to
+  disable both history and connection reuse.
+- Interrupting a GPT Live tool call no longer leaves the next reply waiting
+  for the cancelled tool. Assist now matches native audio to the specific
+  pipeline run, even when two satellites receive identical replies.
 
 ## 1.0.15
 

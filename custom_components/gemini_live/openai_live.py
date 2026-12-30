@@ -45,6 +45,8 @@ _LOGGER = logging.getLogger(__name__)
 HANDOFF_LOGGER = _LOGGER.getChild("handoff")
 _WEBSOCKET_URL = "wss://api.openai.com/v1/live/sessions"
 _START_TIMEOUT = 10
+# Limit paid silence after a noise trigger, without shortening real requests.
+_NO_SPEECH_TIMEOUT = 5.0
 _FINAL_USAGE_TIMEOUT = 2
 _WS_CLOSE_TIMEOUT = 0.5
 _FINAL_MEDIA_BUDGET = 1024 * 1024  # Encoded media bytes plus per-event overhead.
@@ -142,7 +144,7 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                 if session is not None:
                     self._remember(key, session)
                 if (
-                    key[0] == "device" and stop_playback is not None
+                    self._expiry and key[0] == "device" and stop_playback is not None
                     and previous.stop_playback is not None
                     and satellite_id is not None and satellite_id == previous.satellite_id
                     and scoped.settings == previous.settings
@@ -334,7 +336,7 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
 
     def _can_park_turn(self, key: tuple[str, str, str | None], turn: _ScopedTurn) -> bool:
         return (
-            self._scope_turns.get(key) is turn and not self._unloaded
+            bool(self._expiry) and self._scope_turns.get(key) is turn and not self._unloaded
             and turn.conversation_id not in self._completed_conversations
             and turn.conversation_id not in self._sessions_to_retire
             and turn.conversation_id not in self._cancel_tasks
@@ -606,6 +608,9 @@ class OpenAILiveSession:
                 | set(self._response_delegations.values()) | self._continuations
             ) if item is not None
         )
+        # The old tool worker was cancelled. Its continuation may never arrive.
+        # Keep response IDs for late usage reports, not as work for this turn.
+        self._continuations.clear()
         self._new_delegations.clear()
         self._tool_calls.clear()
         self._discarded_output_byte ^= len(self._partial_output_sample)
@@ -730,6 +735,17 @@ class OpenAILiveSession:
             })
         await self._send("response.create")
 
+    def _waiting_for_speech(self) -> bool:
+        """Has the microphone ended without any recognized input or reply?"""
+        return (
+            self._input_ended_at is not None
+            and self._last_speech is None
+            and self._result_due is None
+            and self._delegation_due is None
+            and not any(part.strip() for part in self.user_text)
+            and not any(part.strip() for part in self.assistant_text)
+        )
+
     def _schedule_reply_gap(self) -> None:
         if self._reply_timeout is None or self._reply_timeout.expired():
             return
@@ -743,7 +759,10 @@ class OpenAILiveSession:
             elif self._last_speech is not None:
                 due = max(self._input_ended_at, self._last_speech) + _REPLY_GAP
             else:
-                due = self._input_ended_at + self._response_timeout
+                timeout = self._response_timeout
+                if self._waiting_for_speech():
+                    timeout = min(timeout, _NO_SPEECH_TIMEOUT)
+                due = self._input_ended_at + timeout
         self._reply_timeout.reschedule(due)
 
     def _begin_delegation(self) -> None:
@@ -778,6 +797,10 @@ class OpenAILiveSession:
                 reason = None
                 if self._result_due is not None:
                     reason = "GPT Live did not speak the delegated result in time"
+                elif self._waiting_for_speech():
+                    # End a false wake like an empty microphone turn. Still settle usage.
+                    self._begin_close()
+                    break
                 elif self._last_speech is None:
                     reason = "GPT Live did not produce speech in time"
                 if (

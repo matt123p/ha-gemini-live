@@ -28,7 +28,7 @@
           "web_search": "网页搜索",
           "keep_session_during_playback": "播放期间保持会话",
           "follow_up_timeout": "后续聆听超时（0 为关闭）",
-          "context_expiry": "本地上下文有效期（0 为关闭）",
+          "context_expiry": "本地上下文有效期（0 表示关闭记忆和连接复用）",
           "speech_language": "语音语言 / 地区",
           "use_extended_voices": "使用扩展音色库",
           "system_instruction": "系统提示词",
@@ -49,7 +49,7 @@
           "transcribe_elevenlabs": "转录 ElevenLabs"
         },
         "data_description": {
-          "keep_session_during_playback": "在预计的卫星设备播放期间保持连接，以便打断时复用会话，最多延长 15 秒，可能增加费用。关闭后在生成结束时断开。",
+          "keep_session_during_playback": "默认关闭。启用上下文记忆后，播放期间最多延长连接 15 秒，以便打断时复用会话。可能增加费用。",
           "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
           "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
           "aws_region": "请选择您的 AWS 账户可访问所选 Nova Sonic 模型的区域。",
@@ -96,7 +96,7 @@
           "web_search": "网页搜索",
           "keep_session_during_playback": "播放期间保持会话",
           "follow_up_timeout": "后续聆听超时（0 为关闭）",
-          "context_expiry": "本地上下文有效期（0 为关闭）",
+          "context_expiry": "本地上下文有效期（0 表示关闭记忆和连接复用）",
           "speech_language": "语音语言 / 地区",
           "use_extended_voices": "使用扩展音色库",
           "system_instruction": "系统提示词",
@@ -117,7 +117,7 @@
           "transcribe_elevenlabs": "转录 ElevenLabs"
         },
         "data_description": {
-          "keep_session_during_playback": "在预计的卫星设备播放期间保持连接，以便打断时复用会话，最多延长 15 秒，可能增加费用。关闭后在生成结束时断开。",
+          "keep_session_during_playback": "默认关闭。启用上下文记忆后，播放期间最多延长连接 15 秒，以便打断时复用会话。可能增加费用。",
           "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
           "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
           "aws_region": "请选择您的 AWS 账户可访问所选 Nova Sonic 模型的区域。",
@@ -196,7 +196,7 @@
           "web_search": "网页搜索",
           "keep_session_during_playback": "播放期间保持会话",
           "follow_up_timeout": "后续聆听超时（0 为关闭）",
-          "context_expiry": "本地上下文有效期（0 为关闭）",
+          "context_expiry": "本地上下文有效期（0 表示关闭记忆和连接复用）",
           "speech_language": "语音语言 / 地区",
           "use_extended_voices": "使用扩展音色库",
           "system_instruction": "系统提示词",
@@ -217,7 +217,7 @@
           "transcribe_elevenlabs": "转录 ElevenLabs"
         },
         "data_description": {
-          "keep_session_during_playback": "在预计的卫星设备播放期间保持连接，以便打断时复用会话，最多延长 15 秒，可能增加费用。关闭后在生成结束时断开。",
+          "keep_session_during_playback": "默认关闭。启用上下文记忆后，播放期间最多延长连接 15 秒，以便打断时复用会话。可能增加费用。",
           "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
           "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
           "aws_region": "请选择您的 AWS 账户可访问所选 Nova Sonic 模型的区域。",

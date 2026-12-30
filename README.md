@@ -121,21 +121,23 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 3. Keep **Assist** selected under **LLM APIs** for Home Assistant control and use
    the matching **GPT Live** conversation, STT, and TTS entities in your pipeline.
 
-GPT Live normally opens a fresh connection after speech or typed input and keeps
-recent context locally for follow-ups. A new spoken request on the same satellite
-and user can take over a reply that's still being generated. After an eligible
-satellite voice turn is cancelled, GPT Live stops sending its reply and can keep
-the connection open for up to three seconds for matching new speech, even if
-Home Assistant did not label the cancellation as a satellite abort.
-**Keep session during playback** is on by default. After the reply goes quiet,
-Assist finishes the reply and estimates remaining playback from its PCM, with a
-one-second margin and a 15-second cap on the extra hold. Hassmic does not report
-a reply-specific playback endpoint, so a late interruption can still require a
-new connection. Turn this off to close at the end of generation and avoid the
-extra active-audio charges (up to about $0.0125 at $0.05/min, before any provider
-rounding). Assist can discard audio it has not handed off yet; audio already sent
-to the satellite is up to its player. GPT Live does not label primary WebSocket
-audio by turn.
+GPT Live waits for speech locally before opening a paid session. If the
+microphone stops and there is no transcript, audible reply or delegated work,
+the session closes after five seconds. Recognized requests use the configured
+response timeout. Delegated work has its own deadline.
+
+**Local context expiry** defaults to 15 minutes. Set it to zero to disable
+both local recall and connection reuse. With recall enabled, a new request
+from the same satellite and user can interrupt an active reply. After a
+cancellation, GPT Live can hold the connection for up to three seconds while
+waiting for replacement speech.
+
+**Keep session during playback** is off by default. Enabling it with recall
+allows interruptions to reuse the connection during estimated playback.
+Assist estimates playback from audio duration, adds a one-second margin and
+caps the extra hold at 15 seconds. This may increase active voice charges.
+Audio already sent to a satellite depends on its player, and late interruptions
+may need a new connection.
 
 For the earliest spoken progress on satellites that fetch streaming TTS, leave
 **Transcribe replies** off. With transcripts enabled, Assist can wait for more

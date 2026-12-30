@@ -136,10 +136,12 @@ def test_provider_forms_keep_live_and_realtime_distinct():
     assert live["backend_model"] == "gpt-6-luna"
     assert live["speech_eagerness"] == "medium"
     assert not live["web_search"]
-    assert live[CONF_KEEP_SESSION_DURING_PLAYBACK] is True
+    assert live[CONF_KEEP_SESSION_DURING_PLAYBACK] is False
     assert _provider_schema(PROVIDER_OPENAI_LIVE)({
-        "api_key": "key", CONF_KEEP_SESSION_DURING_PLAYBACK: False,
-    })[CONF_KEEP_SESSION_DURING_PLAYBACK] is False
+        "api_key": "key", CONF_KEEP_SESSION_DURING_PLAYBACK: True,
+    })[CONF_KEEP_SESSION_DURING_PLAYBACK] is True
+    assert "enable_announcements" not in live
+    assert not GPTLiveTTS.can_synthesize_text
     assert "support_barge_in" not in live
     realtime = _provider_schema(PROVIDER_OPENAI)({"api_key": "key"})
     assert realtime["model"].startswith("gpt-realtime")
@@ -779,7 +781,7 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
 @pytest.mark.parametrize(
     "outcome", [
         "reuse", "off", "expiry", "wav-eof", "remote-close", "unload",
-        "hard-deadline", "silent-wake", "cut", "retired", "budget",
+        "hard-deadline", "silent-wake", "cut", "retired", "budget", "recall-off",
     ],
 )
 async def test_playback_hold_finishes_assist_before_closing_socket(monkeypatch, outcome):
@@ -790,8 +792,11 @@ async def test_playback_hold_finishes_assist_before_closing_socket(monkeypatch, 
     if outcome == "cut":
         monkeypatch.setattr("gemini_live.openai_live._ABORT_HANDOFF_LIMIT", 0.15)
     ws = LiveSocket(final_seconds=8)
-    client, http = _client(ws, budget={"limit_day_tokens": 7} if outcome == "budget" else None)
-    config = {CONF_KEEP_SESSION_DURING_PLAYBACK: False} if outcome == "off" else {}
+    options = {"context_expiry": 0} if outcome == "recall-off" else {}
+    client, http = _client(
+        ws, budget={"limit_day_tokens": 7} if outcome == "budget" else None, **options,
+    )
+    config = {CONF_KEEP_SESSION_DURING_PLAYBACK: True} if outcome != "off" else {}
     hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, **config)
     scope = voice_history_key("chat", "kitchen", None)
     try:
@@ -808,7 +813,7 @@ async def test_playback_hold_finishes_assist_before_closing_socket(monkeypatch, 
             # The producer and Intent transcript finish even without a WAV reader.
             await hass.background_tasks[-1]
             assert [chunk async for chunk in old.assistant_text_stream.async_chunks()]
-            if outcome in ("off", "retired", "budget"):
+            if outcome in ("off", "retired", "budget", "recall-off"):
                 assert ws.close_sent.is_set()
             else:
                 held = manager._scope_turns[scope]
@@ -979,7 +984,7 @@ async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypa
     "ordering", [
         "overlap", "abort-first", "intent-abort", "expired", "unmarked", "cancelling",
         "playback-cut", "unmarked-expired", "browser", "different-satellite",
-        "no-input", "wrong-user", "unload", "changed-context", "retired", "retire-during-claim",
+        "no-input", "wrong-user", "unload", "changed-context", "recall-off", "retired", "retire-during-claim",
     ],
 )
 async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering, caplog):
@@ -990,7 +995,8 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering, 
     if ordering in ("expired", "unmarked-expired", "wrong-user"):
         monkeypatch.setattr("gemini_live.openai_live._ABORT_HANDOFF_LIMIT", 0.1)
     old, fresh = LiveSocket(final_seconds=5), LiveSocket(final_seconds=7)
-    client, http = _client(old, fresh)
+    options = {"context_expiry": 0} if ordering == "recall-off" else {}
+    client, http = _client(old, fresh, **options)
     hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
     satellite_id = None if ordering == "browser" else "assist_satellite.kitchen"
     context = ["old-chat", "kitchen", Context(user_id="alice"), None, satellite_id]
@@ -1006,7 +1012,7 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering, 
             await old.started.wait()
             if ordering != "no-input":
                 old.push("session.input_transcript.delta", delta="First", start_ms=100, end_ms=300)
-            if ordering in ("overlap", "changed-context", "cancelling", "retire-during-claim", "playback-cut"):
+            if ordering in ("overlap", "changed-context", "recall-off", "cancelling", "retire-during-claim", "playback-cut"):
                 old.push("session.output_audio.delta", delta=AUDIO)
                 old.push("session.output_audio.delta", delta=AUDIO)
                 result = await first
@@ -1113,7 +1119,7 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering, 
             else:
                 await fresh.started.wait()
                 seed = fresh.sent[0]["session"]["input"]
-                if ordering in ("no-input", "wrong-user"):
+                if ordering in ("no-input", "wrong-user", "recall-off"):
                     assert not seed
                 else:
                     assert seed[0]["content"][0]["text"] == "First"
@@ -1189,6 +1195,67 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering, 
         await manager.async_close_all()
         await asyncio.gather(*hass.background_tasks, return_exceptions=True)
         turns.clear()
+
+
+async def test_interrupt_during_tool_does_not_block_next_delegation(monkeypatch):
+    """The cancelled tool never sends a continuation, but its usage still counts."""
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    async with client.connect(_config()) as live:
+        await live.send_audio(PCM)
+        await live.end_audio()
+        ws.push("session.input_transcript.delta", delta="First", start_ms=100, end_ms=200)
+        ws.push("session.delegation.created", delegation={"id": "old", "response_id": "r1"})
+        ws.backend("response.output_item.done", delegation_id="old", response_id="r1", item={
+            "type": "function_call", "name": "HassTurnOn", "call_id": "c1", "arguments": "{}",
+        })
+        ws.backend("response.completed", delegation_id="old", response={
+            "id": "r1", "usage": {"total_tokens": 3},
+        })
+        async with contextlib.aclosing(live.receive()) as first:
+            assert (await anext(first)).input_transcript
+            assert (await anext(first)).tool_calls
+        assert live.can_handoff
+        live.stop_silence()
+        await live.start_handoff()
+        await live.send_audio(PCM)
+        await live.end_audio()
+        ws.push("session.input_transcript.delta", delta="Second", start_ms=300, end_ms=400)
+        ws.push("session.delegation.created", delegation={"id": "new", "response_id": "r2"}, offset_ms=500)
+        ws.backend("response.completed", delegation_id="new", response={
+            "id": "r2", "usage": {"total_tokens": 4},
+        })
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        async with asyncio.timeout(1):
+            events = [event async for event in live.receive()]
+        assert events[-1].turn_complete
+        assert client.meter.snapshot()["day_tokens"] == 7
+
+
+@pytest.mark.parametrize("recognized", [False, True])
+async def test_short_false_wake_deadline_only_for_unrecognized_audio(monkeypatch, recognized):
+    monkeypatch.setattr("gemini_live.openai_live._NO_SPEECH_TIMEOUT", 0.04)
+    monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.01)
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    async with client.connect(_config()) as live:
+        await live.send_audio(PCM)
+        await live.end_audio()
+        ws.push("session.input_transcript.delta", delta="Hello" if recognized else " ")
+        ws.push("session.output_audio.delta", delta=QUIET)
+        async with contextlib.aclosing(live.receive()) as events:
+            assert (await anext(events)).input_transcript
+            next_event = asyncio.create_task(anext(events))
+            if recognized:
+                await asyncio.sleep(0.08)
+                assert not ws.close_sent.is_set()
+                ws.push("session.output_audio.delta", delta=AUDIO)
+                assert (await asyncio.wait_for(next_event, 1)).audio == PCM
+                next_event = asyncio.create_task(anext(events))
+            assert (await asyncio.wait_for(next_event, 1)).turn_complete
+            assert ws.close_sent.is_set()
+    assert client.meter.snapshot()["day_voice_seconds"] == ws.final_seconds
 
 
 async def test_wav_onset_sends_pcm_without_unwrapping_it_again(monkeypatch):
@@ -1455,7 +1522,7 @@ async def test_assist_streams_progress_while_a_tool_is_pending(monkeypatch, rate
             http.get(stream.url, headers={"Connection": "close"}) as response,
         ):
             assert response.status == 200 and "Transfer-Encoding" not in response.headers
-            assert response.content_type in ("audio/wav", "audio/x-wav")
+            assert response.content_type in ("audio/wav", "audio/x-wav", "audio/vnd.wave")
             prefix = await response.content.readexactly(128)
             assert prefix[:4] == b"RIFF"
             assert prefix[44:] == PCMStreamResampler(rate).process(first, 24000)[:84]
@@ -1483,7 +1550,7 @@ async def test_assist_streams_progress_while_a_tool_is_pending(monkeypatch, rate
         await processor.text_to_speech(answer)
         assert [event.type for event in events[-2:]] == [PipelineEventType.TTS_START, PipelineEventType.TTS_END]
         tts_output = events[-1].data["tts_output"]
-        assert tts_output["mime_type"] in ("audio/wav", "audio/x-wav")
+        assert tts_output["mime_type"] in ("audio/wav", "audio/x-wav", "audio/vnd.wave")
         result_stream = ha_tts.async_get_stream(hass, tts_output["token"])
         assert result_stream is stream and stream.extension == "wav"
         assert adapter_pcm == expected
