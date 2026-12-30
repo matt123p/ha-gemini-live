@@ -26,6 +26,8 @@
           "backend_instructions": "后端指令",
           "speech_eagerness": "回复时机",
           "web_search": "网页搜索",
+          "first_reply_timeout": "首次回复等待时间",
+          "reply_pause": "回复停顿时间",
           "keep_session_during_playback": "播放期间保持会话",
           "follow_up_timeout": "后续聆听超时（0 为关闭）",
           "context_expiry": "本地上下文有效期（0 表示关闭记忆和连接复用）",
@@ -49,6 +51,8 @@
           "transcribe_elevenlabs": "转录 ElevenLabs"
         },
         "data_description": {
+          "first_reply_timeout": "麦克风输入结束后，已识别语音但尚未收到回复或开始委派任务时的最长等待秒数。默认 10 秒，受响应超时限制。",
+          "reply_pause": "回复期间允许的停顿秒数。默认为 5 秒。延长时间可保留较长的停顿，但会增加延迟和费用。",
           "keep_session_during_playback": "默认关闭。启用上下文记忆后，播放期间最多延长连接 15 秒，以便打断时复用会话。可能增加费用。",
           "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
           "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
@@ -94,6 +98,8 @@
           "backend_instructions": "后端指令",
           "speech_eagerness": "回复时机",
           "web_search": "网页搜索",
+          "first_reply_timeout": "首次回复等待时间",
+          "reply_pause": "回复停顿时间",
           "keep_session_during_playback": "播放期间保持会话",
           "follow_up_timeout": "后续聆听超时（0 为关闭）",
           "context_expiry": "本地上下文有效期（0 表示关闭记忆和连接复用）",
@@ -117,6 +123,8 @@
           "transcribe_elevenlabs": "转录 ElevenLabs"
         },
         "data_description": {
+          "first_reply_timeout": "麦克风输入结束后，已识别语音但尚未收到回复或开始委派任务时的最长等待秒数。默认 10 秒，受响应超时限制。",
+          "reply_pause": "回复期间允许的停顿秒数。默认为 5 秒。延长时间可保留较长的停顿，但会增加延迟和费用。",
           "keep_session_during_playback": "默认关闭。启用上下文记忆后，播放期间最多延长连接 15 秒，以便打断时复用会话。可能增加费用。",
           "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
           "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",
@@ -194,6 +202,8 @@
           "backend_instructions": "后端指令",
           "speech_eagerness": "回复时机",
           "web_search": "网页搜索",
+          "first_reply_timeout": "首次回复等待时间",
+          "reply_pause": "回复停顿时间",
           "keep_session_during_playback": "播放期间保持会话",
           "follow_up_timeout": "后续聆听超时（0 为关闭）",
           "context_expiry": "本地上下文有效期（0 表示关闭记忆和连接复用）",
@@ -217,6 +227,8 @@
           "transcribe_elevenlabs": "转录 ElevenLabs"
         },
         "data_description": {
+          "first_reply_timeout": "麦克风输入结束后，已识别语音但尚未收到回复或开始委派任务时的最长等待秒数。默认 10 秒，受响应超时限制。",
+          "reply_pause": "回复期间允许的停顿秒数。默认为 5 秒。延长时间可保留较长的停顿，但会增加延迟和费用。",
           "keep_session_during_playback": "默认关闭。启用上下文记忆后，播放期间最多延长连接 15 秒，以便打断时复用会话。可能增加费用。",
           "aws_access_key_id": "请使用有权调用所选 Bedrock 模型的 IAM 身份。音频、文字、Home Assistant 工具架构和工具结果都会发送到 Bedrock。",
           "aws_session_token": "使用临时 AWS 凭据时请提供会话令牌。",

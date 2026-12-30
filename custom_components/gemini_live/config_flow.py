@@ -37,6 +37,8 @@ from .const import (
     CONF_KEEP_SESSION_DURING_PLAYBACK,
     CONF_MODEL,
     CONF_PROVIDER,
+    CONF_FIRST_REPLY_TIMEOUT,
+    CONF_REPLY_PAUSE,
     CONF_RESPONSE_TIMEOUT,
     CONF_SEARCH_GROUNDING,
     CONF_SPEECH_EAGERNESS,
@@ -58,6 +60,8 @@ from .const import (
     DEFAULT_FOLLOW_UP_SENSITIVITY,
     DEFAULT_MODEL,
     DEFAULT_RESPONSE_TIMEOUT,
+    OPENAI_LIVE_FIRST_REPLY_TIMEOUT,
+    OPENAI_LIVE_REPLY_PAUSE,
     DEFAULT_SEARCH_GROUNDING,
     DEFAULT_SUPPORT_BARGE_IN,
     DEFAULT_THINKING_LEVEL,
@@ -590,13 +594,15 @@ def _provider_schema(
                 default=current.get(CONF_KEEP_SESSION_DURING_PLAYBACK, DEFAULT_KEEP_SESSION_DURING_PLAYBACK),
             ): selector.BooleanSelector(),
         }
-        for key, default, maximum in (
-            (CONF_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT, 30),
-            (CONF_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY, 3600),
+        for key, default, minimum, maximum in (
+            (CONF_FIRST_REPLY_TIMEOUT, OPENAI_LIVE_FIRST_REPLY_TIMEOUT, 1, MAX_RESPONSE_TIMEOUT),
+            (CONF_REPLY_PAUSE, OPENAI_LIVE_REPLY_PAUSE, 1, 15),
+            (CONF_FOLLOW_UP_TIMEOUT, OPENAI_LIVE_FOLLOW_UP_TIMEOUT, 0, 30),
+            (CONF_CONTEXT_EXPIRY, OPENAI_LIVE_CONTEXT_EXPIRY, 0, 3600),
         ):
             fields[vol.Optional(key, default=current.get(key, default))] = (
                 selector.NumberSelector(selector.NumberSelectorConfig(
-                    min=0, max=maximum, step=1,
+                    min=minimum, max=maximum, step=1,
                     mode=selector.NumberSelectorMode.BOX,
                     unit_of_measurement="seconds",
                 ))

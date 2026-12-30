@@ -140,6 +140,8 @@ def test_provider_forms_keep_live_and_realtime_distinct():
     assert _provider_schema(PROVIDER_OPENAI_LIVE)({
         "api_key": "key", CONF_KEEP_SESSION_DURING_PLAYBACK: True,
     })[CONF_KEEP_SESSION_DURING_PLAYBACK] is True
+    assert live["reply_pause"] == 5
+    assert live["first_reply_timeout"] == 10
     assert "enable_announcements" not in live
     assert not GPTLiveTTS.can_synthesize_text
     assert "support_barge_in" not in live
@@ -147,6 +149,7 @@ def test_provider_forms_keep_live_and_realtime_distinct():
     assert realtime["model"].startswith("gpt-realtime")
     assert CONF_KEEP_SESSION_DURING_PLAYBACK not in realtime
     assert "backend_model" not in realtime
+    assert "reply_pause" not in realtime and "first_reply_timeout" not in realtime
 
 
 async def test_entry_creates_separate_adapters_for_stt_and_conversation(monkeypatch):
@@ -781,7 +784,7 @@ async def test_old_playback_cancellation_cannot_cancel_next_turn(monkeypatch):
 @pytest.mark.parametrize(
     "outcome", [
         "reuse", "off", "expiry", "wav-eof", "remote-close", "unload",
-        "hard-deadline", "silent-wake", "cut", "retired", "budget", "recall-off",
+        "hard-deadline", "silent-wake", "cut", "retired", "budget", "recall-off", "satellite-idle",
     ],
 )
 async def test_playback_hold_finishes_assist_before_closing_socket(monkeypatch, outcome):
@@ -796,6 +799,11 @@ async def test_playback_hold_finishes_assist_before_closing_socket(monkeypatch, 
     client, http = _client(
         ws, budget={"limit_day_tokens": 7} if outcome == "budget" else None, **options,
     )
+    if outcome == "satellite-idle":
+        client.meter.hass.states = SimpleNamespace(get=lambda _: SimpleNamespace(state="processing"))
+        unsubscribe = Mock()
+        watch = Mock(return_value=unsubscribe)
+        monkeypatch.setattr("gemini_live.openai_live.async_track_state_change_event", watch)
     config = {CONF_KEEP_SESSION_DURING_PLAYBACK: True} if outcome != "off" else {}
     hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, **config)
     scope = voice_history_key("chat", "kitchen", None)
@@ -833,6 +841,20 @@ async def test_playback_hold_finishes_assist_before_closing_socket(monkeypatch, 
                 ws.push("session.output_audio.delta", delta=AUDIO)
                 assert (await second).text == "Second"
                 await hass.background_tasks[-1]
+            elif outcome == "satellite-idle":
+                _, entity_id, changed = watch.call_args.args
+                assert entity_id == "assist_satellite.kitchen"
+                def transition(old, new):
+                    changed(SimpleNamespace(data={
+                        "old_state": SimpleNamespace(state=old),
+                        "new_state": SimpleNamespace(state=new),
+                    }))
+                transition("processing", "responding")
+                assert held.held is not None
+                transition("responding", "idle")
+                assert held.held is None
+                unsubscribe.assert_called_once_with()
+                await asyncio.wait_for(ws.close_sent.wait(), 0.2)
             elif outcome == "wav-eof":
                 assert [chunk async for chunk in old.audio.async_chunks()] == [PCM]
                 assert not ws.close_sent.is_set()
@@ -928,6 +950,7 @@ async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypa
                 await asyncio.gather(*hass.background_tasks, return_exceptions=True)
                 assert first.closed
 
+            monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
             next_turn = wake("new-chat")
             await second.started.wait()
             expected = [] if boundary == "mid-input" else [("user", "Tell me about Mars.")]
@@ -952,7 +975,6 @@ async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypa
             if playback is not None:
                 await playback.aclose()
                 playback = None
-            monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.02)
             second.push("session.input_transcript.delta", delta="How large is it?")
             second.push("session.output_audio.delta", delta=AUDIO)
             assert (await next_turn).text == "How large is it?"
@@ -1233,6 +1255,134 @@ async def test_interrupt_during_tool_does_not_block_next_delegation(monkeypatch)
         assert client.meter.snapshot()["day_tokens"] == 7
 
 
+@pytest.mark.parametrize("ordering", ["old-first", "new-first", "drain", "missing"])
+@pytest.mark.parametrize("named", [True, False])
+async def test_interrupted_backend_never_blocks_replacement(monkeypatch, ordering, named):
+    """Only the new turn controls completion. Both turns still count toward usage."""
+    monkeypatch.setattr("gemini_live.openai_live._DELEGATION_TIMEOUT", 0.3)
+    ws = LiveSocket()
+    client, _ = _client(ws, reply_pause=0.02, budget={"limit_day_tokens": 100})
+    old = {"id": "old"}
+    if named:
+        old["response_id"] = "r1"
+    terminal = {
+        "delegation_id": "old",
+        "event": {"type": "response.completed", "response": {
+            "id": "r1", "usage": {"total_tokens": 3},
+        }},
+    }
+    async with client.connect(_config()) as live:
+        await live.send_audio(PCM)
+        await live.end_audio()
+        ws.push("session.input_transcript.delta", delta="First", start_ms=100, end_ms=200)
+        ws.push("session.delegation.created", delegation=old)
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        async with contextlib.aclosing(live.receive()) as first:
+            assert (await anext(first)).input_transcript
+            assert (await anext(first)).audio
+        assert live.can_handoff
+        live.stop_silence()
+        await live.start_handoff()
+        await live.send_audio(PCM)
+        await live.end_audio()
+        ws.push("session.input_transcript.delta", delta="Second", start_ms=300, end_ms=400)
+        ws.push("session.delegation.created", delegation={"id": "new", "response_id": "r2"}, offset_ms=500)
+        ws.backend("response.output_item.done", delegation_id="old", item={
+            "type": "function_call", "name": "HassTurnOn", "call_id": "stale", "arguments": "{}",
+        })
+        if ordering == "old-first":
+            ws.push("response.event", **terminal)
+        ws.backend("response.completed", delegation_id="new", response={
+            "id": "r2", "usage": {"total_tokens": 4},
+        })
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        if ordering == "new-first":
+            ws.push("response.event", **terminal)
+        if ordering != "missing":
+            ws.trailing.extend([("response.event", terminal)] * 2)
+        async with asyncio.timeout(1):
+            events = [event async for event in live.receive()]
+        assert events[-1].turn_complete and not any(event.tool_calls for event in events)
+        assert [event.audio for event in events if event.audio] == [PCM]
+    usage = client.meter.snapshot()
+    assert usage["day_delegated_responses"] == (1 if ordering == "missing" else 2)
+    if ordering == "missing":
+        assert usage["budget_blocked"] == "yes"
+    else:
+        assert usage["day_tokens"] == 7 and usage["budget_blocked"] == "no"
+
+
+async def test_background_transcript_does_not_extend_first_reply_timeout():
+    ws = LiveSocket()
+    client, _ = _client(ws, first_reply_timeout=0.05)
+    async with client.connect(_config()) as live:
+        await live.send_audio(PCM)
+        await live.end_audio()
+        ws.push("session.input_transcript.delta", delta="background conversation")
+        async with asyncio.timeout(1), contextlib.aclosing(live.receive()) as events:
+            assert (await anext(events)).input_transcript
+            with pytest.raises(OpenAILiveError, match="did not produce speech"):
+                await anext(events)
+    assert ws.closed and client.meter.snapshot()["day_voice_seconds"] == 4
+
+
+async def test_output_transcript_extends_pause_even_with_display_disabled():
+    ws = LiveSocket()
+    client, _ = _client(ws, reply_pause=0.15)
+    async with client.connect(_config(transcribe_output=False)) as live:
+        await live.send_audio(PCM)
+        await live.end_audio()
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        async with contextlib.aclosing(live.receive()) as events:
+            assert (await anext(events)).audio == PCM
+            second = asyncio.create_task(anext(events))
+            await asyncio.sleep(0.1)
+            ws.push("session.output_transcript.delta", delta="and then")
+            await asyncio.sleep(0.09)
+            ws.push("session.output_audio.delta", delta=AUDIO)
+            assert (await asyncio.wait_for(second, 1)).audio == PCM
+
+
+async def test_quiet_initial_speech_and_calibrated_follow_up(monkeypatch):
+    """Use the existing device profile only after the first spoken command."""
+    ws = LiveSocket()
+    client, http = _client(ws, reply_pause=0.02)
+    hass, entity, manager, turns = _voice_pipeline(
+        client, monkeypatch, follow_up_sensitivity="normal",
+    )
+    try:
+        # A quiet onset just above 0.1% must open immediately, without
+        # mistaking the speaker for a constant noise floor.
+        mic = MicStream()
+        quiet_speech = struct.pack("<hh", 50, -50) * 1600
+        mic.put(quiet_speech)
+        pending = asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
+        await asyncio.wait_for(ws.started.wait(), 1)
+        mic.put(PCM * 3)
+        mic.close()
+        async with asyncio.timeout(1):
+            while sum(frame["type"] == "session.input_audio.append" for frame in ws.sent) < 8:
+                await asyncio.sleep(0)
+        ws.push("session.input_transcript.delta", delta="Hello")
+        ws.push("session.output_audio.delta", delta=AUDIO)
+        result = await asyncio.wait_for(pending, 1)
+        await asyncio.gather(*hass.background_tasks)
+        turn = turns.take_voice_turn("chat", result.text)
+        profile = turn.speech_profile
+        assert profile.device_id == "kitchen"
+        assert profile.noise == pytest.approx(50 * 100 / 32768)
+        assert profile.speech == pytest.approx(1024 * 100 / 32768)
+        manager.set_follow_up_profile("chat", profile)
+        follow_up = MicStream()
+        follow_up.put(struct.pack("<hh", 100, -100) * 8000)
+        follow_up.close()
+        await asyncio.wait_for(entity.async_process_audio_stream(_metadata(), follow_up.chunks()), 1)
+        assert http.ws_connect.await_count == 1
+    finally:
+        await manager.async_close_all()
+        turns.clear()
+
+
 @pytest.mark.parametrize("recognized", [False, True])
 async def test_short_false_wake_deadline_only_for_unrecognized_audio(monkeypatch, recognized):
     monkeypatch.setattr("gemini_live.openai_live._NO_SPEECH_TIMEOUT", 0.04)
@@ -1340,7 +1490,7 @@ async def test_assist_wav_keeps_speech_after_a_slow_pause(monkeypatch, quiet_pcm
     app.router.add_get(view.url, get_audio)
     result = _start_voice(entity)
     try:
-        async with asyncio.timeout(9), TestClient(TestServer(app), version=HttpVersion10) as http:
+        async with asyncio.timeout(12), TestClient(TestServer(app), version=HttpVersion10) as http:
             await ws.started.wait()
             ws.push("session.input_transcript.delta", delta="Count slowly.")
             ws.push("session.output_audio.delta", delta=AUDIO)
@@ -1353,16 +1503,16 @@ async def test_assist_wav_keeps_speech_after_a_slow_pause(monkeypatch, quiet_pcm
                 assert response.status == 200
                 first = await response.content.readexactly(44 + len(PCM))
                 assert first[:4] == b"RIFF" and first[44:] == PCM
-                # 2.2 seconds with no audible output, longer than the old 1.2 s cutoff.
+                # 3.4 seconds of silence must survive the old three-second cutoff.
                 silence = bytes(9600)  # 200 ms of 24 kHz mono PCM16.
-                for _ in range(11):
+                for _ in range(17):
                     await asyncio.sleep(0.2)
                     if quiet_pcm:
                         ws.push("session.output_audio.delta", delta=base64.b64encode(silence).decode())
                 assert not ws.close_sent.is_set()
                 second = b"\x00\x08" * 3200
                 ws.push("session.output_audio.delta", delta=base64.b64encode(second).decode())
-                assert await response.read() == (silence * 11 if quiet_pcm else b"") + second
+                assert await response.read() == (silence * 17 if quiet_pcm else b"") + second
 
             await asyncio.gather(*hass.background_tasks)
             assert ws.closed

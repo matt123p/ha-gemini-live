@@ -14,17 +14,23 @@ import struct
 from typing import Any
 
 from aiohttp import ClientSession, ClientWebSocketResponse, ClientWSTimeout, WSMsgType
+from homeassistant.core import callback
+from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import (
     CONF_API_KEY,
     CONF_BACKEND_INSTRUCTIONS,
     CONF_BACKEND_MODEL,
     CONF_CONTEXT_EXPIRY,
+    CONF_FIRST_REPLY_TIMEOUT,
+    CONF_REPLY_PAUSE,
     CONF_RESPONSE_TIMEOUT,
     CONF_SPEECH_EAGERNESS,
     CONF_THINKING_LEVEL,
     CONF_WEB_SEARCH,
     DEFAULT_RESPONSE_TIMEOUT,
+    OPENAI_LIVE_FIRST_REPLY_TIMEOUT,
+    OPENAI_LIVE_REPLY_PAUSE,
     OPENAI_LIVE_BACKEND_INSTRUCTION,
     OPENAI_LIVE_BACKEND_MODEL,
     OPENAI_LIVE_CONTEXT_EXPIRY,
@@ -53,15 +59,14 @@ _FINAL_MEDIA_BUDGET = 1024 * 1024  # Encoded media bytes plus per-event overhead
 _MEDIA_EVENTS = {
     "session.output_audio.delta", "session.input_transcript.delta", "session.output_transcript.delta"
 }
-# shortcut: pauses longer than 3 s can end a reply; use output completion if Live adds it.
-_REPLY_GAP = 3.0
-_DELEGATED_REPLY_GAP = 3.0
+# Primary WebSocket transcript fragments have no turn-complete marker.
+_REPLY_GAP = OPENAI_LIVE_REPLY_PAUSE
+_DELEGATED_REPLY_GAP = OPENAI_LIVE_REPLY_PAUSE
 _ABORT_HANDOFF_LIMIT = 3.0
 _PLAYBACK_HOLD_LIMIT = 15.0
 _PLAYBACK_MARGIN = 1.0
 _DELEGATION_TIMEOUT = 90.0
 _OUTPUT_RMS_FLOOR = 32  # About -60 dBFS in signed PCM16.
-_QUIET_PCM_LIMIT = int(_REPLY_GAP * 48000)  # 24 kHz mono PCM16 bytes per second.
 _SILENCE_INTERVAL = 0.1
 _SILENCE = base64.b64encode(bytes(4800)).decode("ascii")  # 100 ms of 24 kHz PCM16
 _HISTORY_SCOPES = 32
@@ -104,6 +109,7 @@ class _ScopedTurn:
     held: runtime._LiveConnection | None = None
     expires: asyncio.TimerHandle | None = None
     claiming: _ScopedTurn | None = None
+    unsubscribe_playback: Callable[[], None] | None = None
 
 
 class OpenAILiveSessionManager(runtime.LiveSessionManager):
@@ -267,6 +273,7 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                     self._remember(key, scoped.session)
                     self._detach_voice_turn(scoped, stop_playback=False)
                     self._set_expiry(key, scoped, scoped.session.playback_due)
+                    self._watch_satellite(key, scoped)
                     scoped.session.watch_playback_hold()
                     HANDOFF_LOGGER.debug("turn=%s socket held for estimated playback", trace_id)
         except asyncio.CancelledError:
@@ -342,6 +349,28 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
             and turn.conversation_id not in self._cancel_tasks
         )
 
+    def _watch_satellite(self, key: tuple[str, str, str | None], turn: _ScopedTurn) -> None:
+        """Release this hold early when Assist reports playback has finished."""
+        hass = self.meter.hass
+        if not turn.satellite_id or not getattr(hass, "states", None):
+            return
+        if hass.states.get(turn.satellite_id) is None:
+            return  # Clients without a satellite entity use the PCM deadline.
+
+        @callback
+        def playback_changed(event) -> None:
+            if self._scope_turns.get(key) is not turn or turn.held is None:
+                return
+            old, new = event.data["old_state"], event.data["new_state"]
+            if new is None or new.state == "unavailable" or (
+                old is not None and old.state == "responding" and new.state == "idle"
+            ):
+                self._expire_voice_turn(key, turn, "satellite finished")
+
+        turn.unsubscribe_playback = async_track_state_change_event(
+            hass, turn.satellite_id, playback_changed
+        )
+
     def _set_expiry(self, key: tuple[str, str, str | None], turn: _ScopedTurn, due: float) -> None:
         if turn.expires is not None:
             turn.expires.cancel()
@@ -360,6 +389,9 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
             self._scope_turns.pop(key)
         if turn.expires is not None:
             turn.expires.cancel()
+        if turn.unsubscribe_playback is not None:
+            turn.unsubscribe_playback()
+            turn.unsubscribe_playback = None
         if turn.held is not None:
             HANDOFF_LOGGER.debug("turn=%s held socket closed: %s", turn.trace_id, reason)
             self._close_detached(turn.held)
@@ -514,6 +546,10 @@ class OpenAILiveSession:
         self._seen_calls: set[str] = set()
         self._finished_responses: set[str] = set()
         self._response_delegations: dict[str, str | None] = {}
+        # Outstanding work on an interrupted turn can still send billable events.
+        self._retired_responses: dict[str, str | None] = {}
+        self._retired_unidentified: set[str | None] = set()
+        self._retired_ambiguous = False
         self._unidentified_delegations: set[str | None] = set()
         self._accounted_delegations: set[str] = set()
         self._seen_output_items: set[str] = set()
@@ -532,6 +568,10 @@ class OpenAILiveSession:
         self._input_pcm_bytes = 0
         self._output_pcm_bytes = 0
         self._response_timeout = DEFAULT_RESPONSE_TIMEOUT
+        self._first_reply_timeout = OPENAI_LIVE_FIRST_REPLY_TIMEOUT
+        self._reply_gap = _REPLY_GAP
+        self._delegated_reply_gap = _DELEGATED_REPLY_GAP
+        self._last_output_text: float | None = None
         self._speak_typed_input = False
         self._text_only = False
         self._text_parts: list[str] = []
@@ -610,13 +650,19 @@ class OpenAILiveSession:
         )
         # The old tool worker was cancelled. Its continuation may never arrive.
         # Keep response IDs for late usage reports, not as work for this turn.
+        self._retired_responses.update(self._response_delegations)
+        self._retired_unidentified.update(self._unidentified_delegations)
+        self._retired_ambiguous |= self._ambiguous_backend
+        self._response_delegations.clear()
+        self._unidentified_delegations.clear()
+        self._ambiguous_backend = False
         self._continuations.clear()
         self._new_delegations.clear()
         self._tool_calls.clear()
         self._discarded_output_byte ^= len(self._partial_output_sample)
         self._partial_audio = self._partial_output_sample = b""
         self._quiet_pcm.clear()
-        self._input_ended_at = self._last_speech = self._result_due = None
+        self._input_ended_at = self._last_speech = self._last_output_text = self._result_due = None
         self.estimated_playout_end = self.playback_due = None
         self.completed = False
         self._delegation_due = None
@@ -632,6 +678,11 @@ class OpenAILiveSession:
         self._transcribe_output = config.transcribe_output
         self._speak_typed_input = config.speak_typed_input
         self._response_timeout = float(settings.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT))
+        self._first_reply_timeout = float(
+            settings.get(CONF_FIRST_REPLY_TIMEOUT, OPENAI_LIVE_FIRST_REPLY_TIMEOUT)
+        )
+        self._reply_gap = float(settings.get(CONF_REPLY_PAUSE, _REPLY_GAP))
+        self._delegated_reply_gap = float(settings.get(CONF_REPLY_PAUSE, _DELEGATED_REPLY_GAP))
         web_search = settings.get(CONF_WEB_SEARCH, False)
         tools = [
             {
@@ -755,11 +806,17 @@ class OpenAILiveSession:
         elif self._delegation_due is None and self._input_ended_at is not None:
             if self._result_due is not None:
                 # The backend can finish while Assist is still draining the microphone.
-                due = max(self._result_due, self._input_ended_at + _DELEGATED_REPLY_GAP)
+                due = max(self._result_due, self._input_ended_at + self._delegated_reply_gap)
             elif self._last_speech is not None:
-                due = max(self._input_ended_at, self._last_speech) + _REPLY_GAP
+                due = max(
+                    self._input_ended_at, self._last_speech, self._last_output_text or 0
+                ) + self._reply_gap
             else:
                 timeout = self._response_timeout
+                # A transcript alone can be background conversation. Bound the
+                # wait from mic end, even when further input deltas arrive.
+                if self._input_pcm_bytes and self._last_output_text is None:
+                    timeout = min(timeout, self._first_reply_timeout)
                 if self._waiting_for_speech():
                     timeout = min(timeout, _NO_SPEECH_TIMEOUT)
                 due = self._input_ended_at + timeout
@@ -922,7 +979,9 @@ class OpenAILiveSession:
                 sample * sample for (sample,) in struct.iter_unpack("<h", audio)
             ) < samples * _OUTPUT_RMS_FLOOR ** 2:
                 if self._last_speech is not None:
-                    room = _QUIET_PCM_LIMIT - len(self._quiet_pcm)
+                    # Buffered audio can arrive faster than the wall clock.
+                    seconds = max(OPENAI_LIVE_REPLY_PAUSE, self._reply_gap)
+                    room = int(seconds * 24000) * 2 - len(self._quiet_pcm)
                     self._quiet_pcm.extend(audio[:room])
                 return None
             self._last_speech = asyncio.get_running_loop().time()
@@ -936,6 +995,10 @@ class OpenAILiveSession:
             self.user_text.append(event["delta"])
             return LiveEvent(input_transcript=event["delta"])
         if event["type"] == "session.output_transcript.delta":
+            if event["delta"].strip():
+                self._last_output_text = asyncio.get_running_loop().time()
+                if self._result_due is not None:
+                    self._result_due = self._last_output_text + self._delegated_reply_gap
             self.assistant_text.append(event["delta"])
             if self._transcribe_output and not self._text_only:
                 return LiveEvent(output_transcript=event["delta"])
@@ -943,6 +1006,13 @@ class OpenAILiveSession:
 
     def _delegation_created(self, delegation: dict[str, Any], *, closing: bool = False) -> None:
         delegation_id = delegation["id"]
+        if self._handoff and delegation_id not in self._new_delegations:
+            if response_id := delegation.get("response_id"):
+                if response_id not in self._finished_responses:
+                    self._retired_responses[response_id] = delegation_id
+            else:
+                self._retired_unidentified.add(delegation_id)
+            return
         if response_id := delegation.get("response_id"):
             if response_id in self._finished_responses:
                 return
@@ -976,11 +1046,49 @@ class OpenAILiveSession:
                 calls.update(unassigned)
         return [call for call_id, call in calls.items() if call_id not in self._seen_calls]
 
+    def _account_retired_response(
+        self, event: dict[str, Any], response_id: str | None, delegation_id: str | None
+    ) -> None:
+        """Settle old usage without dispatching calls or touching active deadlines."""
+        if response_id in self._finished_responses:
+            return
+        kind = event["type"]
+        if kind in _TERMINAL_RESPONSES:
+            self._finished_responses.add(response_id)
+            self._retired_responses.pop(response_id, None)
+            self._retired_unidentified.discard(delegation_id)
+            self._meter.record_live_backend(event["response"])
+            if delegation_id is not None:
+                self._accounted_delegations.add(delegation_id)
+            return
+        if kind == "response.output_item.done":
+            item = event["item"]
+            if item["type"] == "web_search_call":
+                self._web_search_calls.add(item["id"])
+            item_id = item.get("id") or item.get("call_id")
+            if item_id and item_id in self._seen_output_items:
+                return
+            if item_id:
+                self._seen_output_items.add(item_id)
+        elif kind not in ("response.created", "response.in_progress"):
+            return
+        if response_id is not None:
+            self._retired_responses[response_id] = delegation_id
+        elif delegation_id not in self._accounted_delegations:
+            self._retired_unidentified.add(delegation_id)
+
     def _response_event(self, envelope: dict[str, Any], *, closing: bool = False) -> list[LiveToolCall]:
         event = envelope["event"]
         event_type = event["type"]
         response_id = event.get("response", {}).get("id") or event.get("response_id")
         delegation_id = envelope.get("delegation_id") or self._response_delegations.get(response_id)
+        if self._handoff and (
+            response_id in self._retired_responses or delegation_id not in self._new_delegations
+        ):
+            self._account_retired_response(
+                event, response_id, self._retired_responses.get(response_id) or delegation_id
+            )
+            return []
         if event_type in ("response.created", "response.in_progress"):
             if response_id in self._finished_responses:
                 return []
@@ -1063,7 +1171,7 @@ class OpenAILiveSession:
                 if self._text_only and event_type == "response.completed" and self._text_parts:
                     self._text_result = "".join(self._text_parts)
                 else:
-                    self._result_due = asyncio.get_running_loop().time() + _DELEGATED_REPLY_GAP
+                    self._result_due = asyncio.get_running_loop().time() + self._delegated_reply_gap
         return []
 
     def _track_voice(self, event: dict[str, Any]) -> None:
@@ -1141,7 +1249,11 @@ class OpenAILiveSession:
                             len(self._finished_responses),
                             self._close_reason or "session ended before speech",
                         )
-                    if self._response_delegations or self._unidentified_delegations or self._ambiguous_backend:
+                    if (
+                        self._response_delegations or self._unidentified_delegations
+                        or self._ambiguous_backend or self._retired_responses
+                        or self._retired_unidentified or self._retired_ambiguous
+                    ):
                         self._meter.record_unfinished_live_backend()
                     self._meter.record_live_session(
                         self._voice_seconds, self._confirmed_usage,

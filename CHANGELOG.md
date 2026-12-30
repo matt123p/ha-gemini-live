@@ -29,9 +29,14 @@ All notable changes to Gemini Live for Home Assistant are documented here.
   no speech, reply or delegated work is detected. **Keep session during
   playback** is off by default. Set **Local context expiry** to zero to
   disable both history and connection reuse.
-- Interrupting a GPT Live tool call no longer leaves the next reply waiting
-  for the cancelled tool. Assist now matches native audio to the specific
-  pipeline run, even when two satellites receive identical replies.
+- GPT Live no longer waits for interrupted work before finishing a new
+  reply. Late usage reports still count. Assist matches native audio to the
+  specific pipeline run, even when two satellites receive identical replies.
+- **First reply timeout** limits the wait after recognized speech to 10
+  seconds by default. **Reply pause** allows five seconds between speech
+  fragments by default. Both settings are adjustable under **Model settings**.
+- GPT Live releases held connections early when a satellite reports that
+  playback has finished.
 
 ## 1.0.15
 

@@ -121,10 +121,23 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 3. Keep **Assist** selected under **LLM APIs** for Home Assistant control and use
    the matching **GPT Live** conversation, STT, and TTS entities in your pipeline.
 
-GPT Live waits for speech locally before opening a paid session. If the
-microphone stops and there is no transcript, audible reply or delegated work,
-the session closes after five seconds. Recognized requests use the configured
-response timeout. Delegated work has its own deadline.
+GPT Live waits for 60 ms above the microphone threshold before opening a
+paid session. The initial threshold is 0.1% of full scale. With **Follow-up
+sensitivity** enabled, subsequent requests use the speech and noise levels
+measured during the first command when those measurements are reliable.
+
+After the microphone stops, GPT Live waits up to five seconds if there is no
+transcript, reply or delegated work. Background speech can still produce a
+transcript. **First reply timeout** limits the wait for a response in that
+case and for other recognized voice requests. It defaults to 10 seconds and
+cannot exceed **Response inactivity timeout**. Delegated work has its own
+deadline.
+
+The [Live WebSocket](https://developers.openai.com/api/reference/resources/live/primary-websocket)
+delivers transcript fragments without a turn boundary. **Reply pause** sets
+how long to wait after the last audible speech or reply text before ending
+the turn. The default is five seconds. Increase it up to 15 seconds if the
+speaker pauses mid-sentence. Longer waits can increase latency and cost.
 
 **Local context expiry** defaults to 15 minutes. Set it to zero to disable
 both local recall and connection reuse. With recall enabled, a new request
@@ -134,8 +147,9 @@ waiting for replacement speech.
 
 **Keep session during playback** is off by default. Enabling it with recall
 allows interruptions to reuse the connection during estimated playback.
-Assist estimates playback from audio duration, adds a one-second margin and
-caps the extra hold at 15 seconds. This may increase active voice charges.
+When a satellite changes from responding to idle, the held connection closes.
+An audio-duration estimate with a one-second margin limits the hold even if
+the satellite does not report completion. The maximum is 15 seconds. This may increase active voice charges.
 Audio already sent to a satellite depends on its player, and late interruptions
 may need a new connection.
 
