@@ -4,11 +4,22 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
-- Gemini Live can now read announcements and standalone TTS messages in the
-  configured voice. Turn on **Enable text-to-speech announcements** under
-  **Model settings** to use it. This is off by default. Thanks to
+### v1.0.16b1 — Nightly beta
+
+- The [nightly workflow](https://github.com/matt123p/ha-gemini-live/actions/workflows/nightly-beta.yml)
+  checks for integration changes daily at 02:17 UTC. It publishes a beta
+  after tests and validation pass. Stable updates remain the default.
+- Gemini Live can now read satellite announcements, conversation opening
+  messages and `tts.speak` text in the configured voice. Thanks to
   [@oerlich](https://github.com/oerlich) for
   [PR #35](https://github.com/matt123p/ha-gemini-live/pull/35).
+- **Enable text-to-speech announcements** is off by default. Turn it on
+  under **Model settings** for a Gemini entry. Each uncached announcement
+  sends the text to Google, counts toward usage budgets and may incur charges.
+  Other providers keep their existing playback behaviour.
+- Slow playback no longer triggers the Gemini response timeout. Failed,
+  incomplete or over-budget announcements report an error so Home Assistant
+  can retry the same message without replaying cached silence.
 
 ## 1.0.15
 
