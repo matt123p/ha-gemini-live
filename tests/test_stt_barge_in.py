@@ -809,6 +809,7 @@ async def test_audio_entry_point_forwards_resolved_pipeline_context(
             "device-1",
             source_context,
             "tts-token",
+            None,
         ),
     )
 
@@ -862,7 +863,7 @@ async def test_barge_in_drops_provider_transcript_when_transcription_disabled(
     # Assistant; pin it so the published turn can be looked up below.
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
-        lambda *_args, **_kwargs: ("conversation-1", None, None, None),
+        lambda *_args, **_kwargs: ("conversation-1", None, None, None, None),
     )
 
     mic = MicStream()

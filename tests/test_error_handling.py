@@ -169,7 +169,7 @@ async def test_voice_quota_returns_message_and_creates_repair(
     )
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
-        lambda *_: ("conversation-1", None, None, None),
+        lambda *_: ("conversation-1", None, None, None, None),
     )
 
     class QuotaSession(ScriptedSession):

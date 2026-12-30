@@ -36,6 +36,7 @@ from gemini_live.conversation import GPTLiveConversationAgent
 from gemini_live.live import LiveConfig, LiveTool, LiveToolResponse
 from gemini_live.meter import BudgetExceeded, USAGE_OPTIONS, UsageMeter
 from gemini_live.openai_live import (
+    HANDOFF_LOGGER,
     OpenAILiveClient,
     OpenAILiveError,
     OpenAILiveSessionManager,
@@ -537,7 +538,10 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
         client, monkeypatch, follow_up_only_after_question=True,
         follow_up_timeout=follow_up_timeout, transcribe=transcribe_output,
     )
-    monkeypatch.setattr("gemini_live.stt.active_pipeline_context", lambda *_: ("chat", "kitchen", None, None))
+    monkeypatch.setattr(
+        "gemini_live.stt.active_pipeline_context",
+        lambda *_: ("chat", "kitchen", None, None, "assist_satellite.kitchen"),
+    )
     assert entity.audio_processing.requires_external_vad
     mic = MicStream()
     pending = asyncio.create_task(entity.async_process_audio_stream(_metadata(), mic.chunks()))
@@ -724,7 +728,7 @@ def _voice_pipeline(client, monkeypatch, **config):
     _bind_client(entity, client)
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
-        lambda *_: ("chat", "kitchen", Context(), None),
+        lambda *_: ("chat", "kitchen", Context(), None, "assist_satellite.kitchen"),
     )
     return hass, entity, manager, turns
 
@@ -872,20 +876,23 @@ async def test_cut_reply_keeps_context_on_same_satellite_with_new_ha_id(monkeypa
 
 @pytest.mark.parametrize(
     "ordering", [
-        "overlap", "abort-first", "intent-abort", "expired", "unmarked",
-        "no-input", "wrong-user", "unload",
+        "overlap", "abort-first", "intent-abort", "expired", "unmarked", "cancelling",
+        "playback-cut", "unmarked-expired", "browser", "different-satellite",
+        "no-input", "wrong-user", "unload", "changed-context", "retired", "retire-during-claim",
     ],
 )
-async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering):
+async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering, caplog):
     from homeassistant.components import assist_pipeline
 
+    caplog.set_level("DEBUG", logger=HANDOFF_LOGGER.name)
     monkeypatch.setattr("gemini_live.openai_live._REPLY_GAP", 0.06)
-    if ordering in ("expired", "wrong-user"):
+    if ordering in ("expired", "unmarked-expired", "wrong-user"):
         monkeypatch.setattr("gemini_live.openai_live._ABORT_HANDOFF_LIMIT", 0.1)
     old, fresh = LiveSocket(final_seconds=5), LiveSocket(final_seconds=7)
     client, http = _client(old, fresh)
     hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
-    context = ["old-chat", "kitchen", Context(user_id="alice"), None]
+    satellite_id = None if ordering == "browser" else "assist_satellite.kitchen"
+    context = ["old-chat", "kitchen", Context(user_id="alice"), None, satellite_id]
     monkeypatch.setattr("gemini_live.stt.active_pipeline_context", lambda *_: tuple(context))
     call = AsyncMock(return_value={"success": True})
     api = SimpleNamespace(tools=[], api_prompt="", custom_serializer=None, async_call_tool=call)
@@ -898,13 +905,16 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering):
             await old.started.wait()
             if ordering != "no-input":
                 old.push("session.input_transcript.delta", delta="First", start_ms=100, end_ms=300)
-            if ordering == "overlap":
+            if ordering in ("overlap", "changed-context", "cancelling", "retire-during-claim", "playback-cut"):
                 old.push("session.output_audio.delta", delta=AUDIO)
                 old.push("session.output_audio.delta", delta=AUDIO)
                 result = await first
                 turn = turns.take_voice_turn("old-chat", result.text)
                 playback = turn.audio.async_chunks()
                 assert await anext(playback) == PCM
+                if ordering == "playback-cut":
+                    await playback.aclose()
+                    assert manager._scope_turns[scope].held is not None
             else:
                 # The ESPHome abort cancels the real Assist STT entry point
                 # before the new run starts reading its microphone.
@@ -919,7 +929,7 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering):
                     await asyncio.sleep(0)
                 reason = (
                     getattr(assist_pipeline, "SATELLITE_ABORT", None)
-                    if ordering != "unmarked" else None
+                    if ordering not in ("unmarked", "unmarked-expired", "browser") else None
                 )
                 if ordering == "intent-abort":
                     old.push("session.output_audio.delta", delta=AUDIO)
@@ -938,25 +948,50 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering):
                     first.cancel(reason)
                 with pytest.raises(asyncio.CancelledError):
                     await first
-                if reason is not None and ordering != "no-input":
+                if ordering not in ("no-input", "browser"):
                     assert not old.close_sent.is_set()
                     assert scoped.expires is not None
                     deadline = scoped.expires
-                    manager.abort_voice_turn(scoped.task)
+                    manager.hold_voice_turn(scoped.task)
                     assert scoped.expires is deadline
                 if ordering == "unload":
                     await manager.async_close_all()
                     assert old.closed and client.meter.snapshot()["day_voice_seconds"] == 5
                     return
-                if ordering not in ("abort-first", "intent-abort", "wrong-user") or reason is None:
+                if ordering == "retired":
+                    manager.retire_session("old-chat")
+                if ordering in ("expired", "unmarked-expired", "no-input", "retired", "browser"):
                     await old.transport_closed.wait()
-            reuse = ordering == "overlap" or (
-                ordering in ("abort-first", "intent-abort") and hasattr(assist_pipeline, "SATELLITE_ABORT")
-            )
+                    assert http.ws_connect.await_count == 1
+            reuse = ordering in ("overlap", "abort-first", "intent-abort", "unmarked", "cancelling", "playback-cut")
             target = old if reuse else fresh
             context[0] = "old-chat" if ordering == "abort-first" else "new-chat"
             if ordering == "wrong-user":
                 context[2] = Context(user_id="bob")
+            if ordering == "different-satellite":
+                context[4] = "assist_satellite.other"
+            if ordering == "changed-context":
+                api.api_prompt = "private dynamic prompt"
+            if ordering in ("cancelling", "retire-during-claim"):
+                old_turn = manager._scope_turns[scope]
+                acquire = manager.acquire
+
+                @contextlib.asynccontextmanager
+                async def acquire_after_cancel(*args, **kwargs):
+                    assert old_turn.held is None and old_turn.task.cancel()
+                    assert old_turn.task.cancelling()
+                    if ordering == "retire-during-claim":
+                        stop_playback = old_turn.stop_playback
+
+                        def stop_and_retire():
+                            stop_playback()
+                            asyncio.get_running_loop().call_soon(manager.retire_session, "old-chat")
+
+                        old_turn.stop_playback = stop_and_retire
+                    async with acquire(*args, **kwargs) as session:
+                        yield session
+
+                monkeypatch.setattr(manager, "acquire", acquire_after_cancel)
             second = _start_voice(entity)
             if reuse:
                 while True:
@@ -1026,12 +1061,27 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering):
                 resample_16k_to_24k(PCM) * (2 if reuse else 1)
             )
             assert client.meter.snapshot()["day_voice_seconds"] == (5 if reuse else 12)
+            assert client.meter.snapshot()["day_connections"] == (1 if reuse else 2)
             tokens = (9 if reuse else 0) + (2 if ordering == "overlap" else 0)
             assert client.meter.snapshot().get("day_tokens", 0) == tokens
             assert [
                 event["item"]["call_id"] for event in old.sent if event["type"] == "response.item.create"
             ] == (["new-call"] if ordering == "overlap" else [])
             assert call.await_count == int(ordering == "overlap")
+            handoff_log = "\n".join(
+                record.getMessage() for record in caplog.records if record.name == HANDOFF_LOGGER.name
+            )
+            assert f"socket={'reused' if reuse else 'new'}" in handoff_log
+            if ordering == "changed-context":
+                assert "signature_matches=False changed_fields=backend_context" in handoff_log
+            if ordering in ("expired", "unmarked-expired"):
+                assert "held socket closed: deadline" in handoff_log
+            if ordering in ("retired", "retire-during-claim"):
+                assert "held socket closed: session retired" in handoff_log
+            if ordering == "unmarked":
+                assert "STT cancelled: satellite_abort=False" in handoff_log
+            for private_value in ("old-chat", "new-chat", "kitchen", "alice", "test-key", "private dynamic prompt"):
+                assert private_value not in handoff_log
     finally:
         if playback is not None:
             await playback.aclose()

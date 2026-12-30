@@ -124,10 +124,10 @@ available API quota; this integration does not offer ChatGPT sign-in. Check your
 
 GPT Live normally opens a fresh connection after speech or typed input and keeps
 recent context locally for follow-ups. A new spoken request on the same satellite
-and user can take over a reply that's still being generated. When Home Assistant
-identifies an Assist cancellation as a satellite abort, GPT Live may keep that
-connection open for up to three seconds for new speech. Otherwise it closes
-immediately on cancellation unless the new request has already claimed it.
+and user can take over a reply that's still being generated. After an eligible
+satellite voice turn is cancelled, GPT Live stops sending its reply and can keep
+the connection open for up to three seconds for matching new speech, even if
+Home Assistant did not label the cancellation as a satellite abort.
 Already-generated playback cuts start a fresh turn. Assist discards audio it
 has not handed off yet; audio already sent to the satellite is up to its player.
 GPT Live does not label primary WebSocket audio by turn.

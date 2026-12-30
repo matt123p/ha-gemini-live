@@ -670,8 +670,8 @@ def active_intent_tts_token(
 def active_pipeline_context(
     hass: HomeAssistant,
     stt_entity_id: str,
-) -> tuple[str, str | None, Context | None, str | None]:
-    """Resolve the conversation, device, context, and TTS token of the STT run.
+) -> tuple[str, str | None, Context | None, str | None, str | None]:
+    """Resolve the STT run's conversation, device, context, TTS token and satellite.
 
     Home Assistant keeps these on PipelineRun but does not currently pass them
     through SpeechMetadata. The device ID is the same one Home Assistant
@@ -687,7 +687,7 @@ def active_pipeline_context(
     try:
         from homeassistant.components.assist_pipeline import PipelineEventType  # noqa: PLC0415
 
-        candidates: list[tuple[str, str, str | None, Context | None, str | None]] = []
+        candidates: list[tuple[str, str, str | None, Context | None, str | None, str | None]] = []
         for run, events in _pipeline_runs(hass):
             conversation_id: str | None = None
             tts_token: str | None = None
@@ -713,16 +713,17 @@ def active_pipeline_context(
                     stt_ended = True
             if conversation_id and stt_started and not stt_ended:
                 candidates.append(
-                    (stt_started, conversation_id, device_id, getattr(run, "context", None), tts_token)
+                    (stt_started, conversation_id, device_id, getattr(run, "context", None),
+                     tts_token, getattr(run, "satellite_id", None))
                 )
         if candidates:
-            _, conversation_id, device_id, pipeline_context, tts_token = max(
+            _, conversation_id, device_id, pipeline_context, tts_token, satellite_id = max(
                 candidates,
                 key=lambda candidate: candidate[0],
             )
             if not isinstance(pipeline_context, Context):
                 pipeline_context = None
-            return conversation_id, device_id, pipeline_context, tts_token
+            return conversation_id, device_id, pipeline_context, tts_token, satellite_id
     except Exception:  # noqa: BLE001
         _LOGGER.debug(
             "Could not resolve active pipeline conversation ID",
@@ -735,4 +736,4 @@ def active_pipeline_context(
         "using temporary conversation %s",
         conversation_id,
     )
-    return conversation_id, None, None, None
+    return conversation_id, None, None, None, None

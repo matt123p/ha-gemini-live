@@ -72,6 +72,7 @@ def _pipeline_run(
     started_at: str,
     context: object,
     device_id: str = "device-1",
+    satellite_id: str | None = "assist_satellite.test",
     stt_entity_id: str = "stt.live_model",
     final_event: PipelineEventType | None = None,
 ):
@@ -94,6 +95,7 @@ def _pipeline_run(
         pipeline=SimpleNamespace(id="pipeline-1"),
         stt_provider=SimpleNamespace(entity_id=stt_entity_id),
         _device_id=device_id,
+        satellite_id=satellite_id,
         context=context,
         events=events,
     )
@@ -127,7 +129,7 @@ def test_active_pipeline_context_preserves_the_run_context():
         context=source_context,
     )
 
-    conversation_id, device_id, pipeline_context, tts_token = active_pipeline_context(
+    conversation_id, device_id, pipeline_context, tts_token, satellite_id = active_pipeline_context(
         _hass_with_pipeline_runs(run),
         "stt.live_model",
     )
@@ -138,6 +140,7 @@ def test_active_pipeline_context_preserves_the_run_context():
     assert pipeline_context.user_id == "voice-user"
     assert pipeline_context.parent_id == "parent-context"
     assert tts_token == "run-1-tts"
+    assert satellite_id == "assist_satellite.test"
 
 
 @pytest.mark.parametrize("provider_attribute", [False, True])
@@ -163,7 +166,7 @@ def test_active_pipeline_context_matches_stt_event_engine(provider_attribute):
 
     assert active_pipeline_context(
         _hass_with_pipeline_runs(run, other), "stt.live_model"
-    ) == ("conversation-1", "device-1", run.context, "run-1-tts")
+    ) == ("conversation-1", "device-1", run.context, "run-1-tts", "assist_satellite.test")
 
 
 def test_active_pipeline_context_selects_the_most_recent_concurrent_run():
@@ -182,7 +185,7 @@ def test_active_pipeline_context_selects_the_most_recent_concurrent_run():
         device_id="device-2",
     )
 
-    conversation_id, device_id, pipeline_context, tts_token = active_pipeline_context(
+    conversation_id, device_id, pipeline_context, tts_token, _satellite_id = active_pipeline_context(
         _hass_with_pipeline_runs(older, newer),
         "stt.live_model",
     )
@@ -216,7 +219,7 @@ def test_active_pipeline_context_ignores_finished_and_error_runs(monkeypatch):
     assert active_pipeline_context(
         _hass_with_pipeline_runs(finished, failed),
         "stt.live_model",
-    ) == ("temporary-conversation", None, None, None)
+    ) == ("temporary-conversation", None, None, None, None)
 
 
 def test_active_pipeline_context_rejects_an_invalid_context():
@@ -230,7 +233,7 @@ def test_active_pipeline_context_rejects_an_invalid_context():
     assert active_pipeline_context(
         _hass_with_pipeline_runs(run),
         "stt.live_model",
-    ) == ("conversation-1", "device-1", None, "run-1-tts")
+    ) == ("conversation-1", "device-1", None, "run-1-tts", "assist_satellite.test")
 
 
 def test_typed_tts_token_requires_the_exact_active_assist_run():

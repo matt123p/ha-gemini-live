@@ -7,7 +7,7 @@ import base64
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import json
 import logging
 import struct
@@ -42,6 +42,7 @@ from . import runtime
 from .utils import resample_16k_to_24k
 
 _LOGGER = logging.getLogger(__name__)
+HANDOFF_LOGGER = _LOGGER.getChild("handoff")
 _WEBSOCKET_URL = "wss://api.openai.com/v1/live/sessions"
 _START_TIMEOUT = 10
 _FINAL_USAGE_TIMEOUT = 2
@@ -92,9 +93,13 @@ class _ScopedTurn:
     conversation_id: str
     stop_playback: Callable[[], None] | None
     settings: dict[str, Any] | None
+    config: LiveConfig
+    trace_id: str | None
+    satellite_id: str | None
     session: OpenAILiveSession | None = None
     held: runtime._LiveConnection | None = None
     expires: asyncio.TimerHandle | None = None
+    claiming: _ScopedTurn | None = None
 
 
 class OpenAILiveSessionManager(runtime.LiveSessionManager):
@@ -113,19 +118,19 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
     @asynccontextmanager
     async def acquire(
         self, conversation_id: str, client: LiveClient, config: LiveConfig,
-        *, stop_playback: Callable[[], None] | None = None,
+        *, stop_playback: Callable[[], None] | None = None, trace_id: str | None = None,
+        satellite_id: str | None = None,
     ) -> AsyncIterator[LiveSession]:
         """Claim a live voice turn or restore its context on a new socket."""
         key = config.history_key
         task = asyncio.current_task()
         scoped = None
-        detached = None
         previous = None
         if key is not None and task is not None:
             previous = self._scope_turns.get(key)
             settings = client.settings if isinstance(client, OpenAILiveClient) else None
             self._scope_turns[key] = scoped = _ScopedTurn(
-                task, conversation_id, stop_playback, settings,
+                task, conversation_id, stop_playback, settings, config, trace_id, satellite_id,
             )
         try:
             if previous is not None and previous.task is not task:
@@ -136,36 +141,56 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                 if (
                     key[0] == "device" and stop_playback is not None
                     and previous.stop_playback is not None
+                    and satellite_id is not None and satellite_id == previous.satellite_id
                     and scoped.settings == previous.settings
-                    and (previous.held is not None or not previous.task.cancelling())
+                    and not self._unloaded
                     and session is not None and session.can_handoff
                     and connection is not None and connection.session is session
                     and connection.config_signature == self._config_signature(config)
                     and conversation_id not in self._cancel_tasks
                     and previous.conversation_id not in self._cancel_tasks
-                    and (
-                        previous.held is not None
-                        or previous.conversation_id not in self._completed_conversations
-                    )
+                    and previous.conversation_id not in self._completed_conversations
                     and previous.conversation_id not in self._sessions_to_retire
                     and (conversation_id == previous.conversation_id
                          or conversation_id not in self._connections)
                 ):
                     if previous.held is None:
                         self._detach_voice_turn(previous)
-                    detached, previous.held = previous.held, None
-                    if previous.expires is not None:
-                        previous.expires.cancel()
-                elif session is not None:
-                    if previous.stop_playback is not None:
-                        previous.stop_playback()
-                    if previous.held is not None:
-                        self._expire_voice_turn(key, previous)
-                    else:
-                        session._begin_close("GPT Live turn was interrupted")
+                    scoped.claiming = previous
+                else:
+                    if HANDOFF_LOGGER.isEnabledFor(logging.DEBUG) and stop_playback is not None:
+                        changed = ",".join(
+                            field.name for field in fields(config)
+                            if getattr(config, field.name) != getattr(previous.config, field.name)
+                        )
+                        HANDOFF_LOGGER.debug(
+                            "turn=%s previous=%s handoff rejected: held=%s eligible=%s satellite_matches=%s "
+                            "connection_matches=%s settings_match=%s "
+                            "signature_matches=%s changed_fields=%s "
+                            "cleanup_pending=%s previous_complete=%s retiring=%s target_busy=%s",
+                            trace_id, previous.trace_id, previous.held is not None,
+                            session is not None and session.can_handoff,
+                            satellite_id is not None and satellite_id == previous.satellite_id,
+                            connection is not None and connection.session is session,
+                            scoped.settings == previous.settings,
+                            connection is not None and connection.config_signature == self._config_signature(config),
+                            changed or "-",
+                            conversation_id in self._cancel_tasks or previous.conversation_id in self._cancel_tasks,
+                            previous.conversation_id in self._completed_conversations,
+                            previous.conversation_id in self._sessions_to_retire,
+                            conversation_id != previous.conversation_id and conversation_id in self._connections,
+                        )
+                    if session is not None:
+                        if previous.stop_playback is not None:
+                            previous.stop_playback()
+                        if previous.held is not None:
+                            self._expire_voice_turn(key, previous, "claim rejected")
+                        else:
+                            session._begin_close("GPT Live turn was interrupted")
                 if not previous.task.cancelling():
                     previous.task.cancel()
-                if detached is not None:
+                if scoped.claiming is not None:
+                    # Let the old reader exit before reattaching; its finally block sees no connection.
                     due = min(
                         session._session_due,
                         asyncio.get_running_loop().time() + _ABORT_HANDOFF_LIMIT,
@@ -178,54 +203,98 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                     except TimeoutError:
                         pass
                     if (
-                        session.is_open and not self._unloaded
+                        previous.held is not None and session.is_open and not self._unloaded
                         and asyncio.get_running_loop().time() < due
-                        and conversation_id not in self._connections
                     ):
                         try:
                             async with asyncio.timeout_at(due):
                                 self.meter.check(continuation=True)
                                 await session.start_handoff()
-                        except (OpenAILiveError, TimeoutError):
-                            pass  # The replacement has not sent any audio yet, so it can reconnect.
+                        except (OpenAILiveError, TimeoutError) as err:
+                            HANDOFF_LOGGER.debug(
+                                "turn=%s previous=%s handoff setup failed: %s",
+                                trace_id, previous.trace_id, type(err).__name__,
+                            )
                         else:
-                            self._connections[conversation_id] = detached
-                            detached = None
-                    if detached is not None:
-                        self._close_detached(detached)
-                        detached = None
+                            if (
+                                previous.held is not None and session.is_open and not self._unloaded
+                                and self._scope_turns.get(key) is scoped
+                                and asyncio.get_running_loop().time() < due
+                                and conversation_id not in self._connections
+                                and conversation_id not in self._cancel_tasks
+                                and previous.conversation_id not in self._cancel_tasks
+                            ):
+                                self._connections[conversation_id], previous.held = previous.held, None
+                    self._expire_voice_turn(key, previous, "claim abandoned")
+                    scoped.claiming = None
             elif stop_playback is not None:
-                await self.async_prepare_for_new_turn(conversation_id)
+                cancelled = await self.async_prepare_for_new_turn(conversation_id)
+                HANDOFF_LOGGER.debug(
+                    "turn=%s no matching active or held turn; device_scope=%s user_present=%s same_chat_cleanup=%s",
+                    trace_id, key is not None and key[0] == "device", key is not None and key[2] is not None,
+                    cancelled,
+                )
             if stop_playback is not None:
                 self.reset_conversation(conversation_id)
             async with super().acquire(conversation_id, client, config) as turn:
                 if scoped and isinstance(turn, MeteredTurn) and isinstance(turn.session, OpenAILiveSession):
                     scoped.session = turn.session
+                    if stop_playback is not None:
+                        reused = previous is not None and scoped.session is previous.session
+                        HANDOFF_LOGGER.debug(
+                            "turn=%s previous=%s socket=%s",
+                            trace_id, previous.trace_id if previous else None, "reused" if reused else "new",
+                        )
                 yield turn
         except asyncio.CancelledError:
             if key is not None and scoped is not None and scoped.session is not None:
                 self._remember(key, scoped.session)
             raise
         finally:
-            if detached is not None:
-                self._close_detached(detached)
+            if scoped is not None and scoped.session is not None and stop_playback is not None:
+                HANDOFF_LOGGER.debug(
+                    "turn=%s producer exited: completed=%s held=%s",
+                    trace_id, scoped.session.completed, scoped.held is not None,
+                )
+            if scoped is not None and scoped.claiming is not None:
+                self._expire_voice_turn(key, scoped.claiming, "claim cancelled")
             if scoped is not None and scoped.held is None and self._scope_turns.get(key) is scoped:
                 self._scope_turns.pop(key)
 
-    def abort_voice_turn(self, task: asyncio.Task) -> None:
-        """Park only an eligible satellite-aborted turn, until another run brings speech."""
+    def hold_voice_turn(self, task: asyncio.Task) -> None:
+        """Park an eligible cancelled satellite turn until another run brings speech."""
         for key, turn in self._scope_turns.items():
-            if turn.task is not task or key[0] != "device" or turn.stop_playback is None:
+            if (
+                turn.task is not task or key[0] != "device"
+                or turn.satellite_id is None or turn.stop_playback is None
+            ):
                 continue
+            if turn.held is not None:
+                return
             connection = self._connections.get(turn.conversation_id)
             if (
-                self._unloaded or turn.held is not None or task.cancelling()
+                self._unloaded
                 or turn.session is None or not turn.session.can_handoff
                 or connection is None or connection.session is not turn.session
                 or turn.conversation_id in self._cancel_tasks
                 or turn.conversation_id in self._completed_conversations
                 or turn.conversation_id in self._sessions_to_retire
             ):
+                if HANDOFF_LOGGER.isEnabledFor(logging.DEBUG):
+                    session = turn.session
+                    HANDOFF_LOGGER.debug(
+                        "turn=%s cancellation not held: eligible=%s open=%s completed=%s "
+                        "mic_ended=%s input_transcribed=%s "
+                        "cleanup_pending=%s retiring=%s unloading=%s",
+                        turn.trace_id, session is not None and session.can_handoff,
+                        session is not None and session.is_open,
+                        session is not None and session.completed,
+                        session is not None and session._input_ended_at is not None,
+                        session is not None and bool(session.user_text),
+                        turn.conversation_id in self._cancel_tasks,
+                        turn.conversation_id in self._completed_conversations or turn.conversation_id in self._sessions_to_retire,
+                        self._unloaded,
+                    )
                 return
             self._remember(key, turn.session)
             self._detach_voice_turn(turn)
@@ -234,6 +303,10 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
                 min(loop.time() + _ABORT_HANDOFF_LIMIT, turn.session._session_due),
                 self._expire_voice_turn, key, turn,
             )
+            HANDOFF_LOGGER.debug(
+                "turn=%s cancelled socket held: remaining_ms=%.0f",
+                turn.trace_id, (turn.expires.when() - loop.time()) * 1000,
+            )
             return
 
     def _detach_voice_turn(self, turn: _ScopedTurn) -> None:
@@ -241,12 +314,15 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
         turn.stop_playback()
         turn.session.stop_silence()
 
-    def _expire_voice_turn(self, key: tuple[str, str, str | None], turn: _ScopedTurn) -> None:
+    def _expire_voice_turn(
+        self, key: tuple[str, str, str | None], turn: _ScopedTurn, reason: str = "deadline",
+    ) -> None:
         if self._scope_turns.get(key) is turn:
             self._scope_turns.pop(key)
         if turn.expires is not None:
             turn.expires.cancel()
         if turn.held is not None:
+            HANDOFF_LOGGER.debug("turn=%s held socket closed: %s", turn.trace_id, reason)
             self._close_detached(turn.held)
             turn.held = None
 
@@ -255,10 +331,24 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
         connection.session._begin_close()
         asyncio.create_task(connection.context_manager.__aexit__(None, None, None))
 
+    def _close_held_turns(self, conversation_id: str | None, reason: str) -> None:
+        for key, scoped in tuple(self._scope_turns.items()):
+            turn = scoped.claiming or scoped
+            if turn.held is not None and (
+                conversation_id is None or conversation_id in (turn.conversation_id, scoped.conversation_id)
+            ):
+                self._expire_voice_turn(key, turn, reason)
+
+    def complete_conversation(self, conversation_id: str) -> None:
+        super().complete_conversation(conversation_id)
+        self._close_held_turns(conversation_id, "conversation completed")
+
+    def retire_session(self, conversation_id: str) -> None:
+        super().retire_session(conversation_id)
+        self._close_held_turns(conversation_id, "session retired")
+
     async def async_close(self, conversation_id: str) -> None:
-        for key, turn in tuple(self._scope_turns.items()):
-            if turn.held is not None and turn.conversation_id == conversation_id:
-                self._expire_voice_turn(key, turn)
+        self._close_held_turns(conversation_id, "conversation close")
         await super().async_close(conversation_id)
 
     def _remember(self, key: tuple[str, str, str | None], session: OpenAILiveSession) -> None:
@@ -296,9 +386,7 @@ class OpenAILiveSessionManager(runtime.LiveSessionManager):
     async def async_close_all(self) -> None:
         """Close turns and settle billed usage before the entry saves its meter."""
         self._unloaded = True
-        for key, turn in tuple(self._scope_turns.items()):
-            if turn.held is not None:
-                self._expire_voice_turn(key, turn)
+        self._close_held_turns(None, "integration unload")
         for key in tuple(self._history):
             self._forget(key)
         await super().async_close_all()
