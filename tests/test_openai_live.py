@@ -1094,6 +1094,66 @@ async def test_stt_ignores_quiet_onset_and_tail_but_keeps_short_pauses(monkeypat
         turns.clear()
 
 
+@pytest.mark.parametrize("quiet_pcm", [False, True], ids=["no-deltas", "quiet-pcm"])
+async def test_assist_wav_keeps_speech_after_a_slow_pause(monkeypatch, quiet_pcm):
+    ws = LiveSocket()
+    client, _ = _client(ws)
+    hass, entity, manager, turns = _voice_pipeline(client, monkeypatch)
+    playback = GPTLiveTTS(entity.entry)
+    playback.hass = hass
+    playback._attr_name = "GPT Live"
+    monkeypatch.setattr(playback, "async_write_ha_state", lambda: None)
+    monkeypatch.setattr(ha_tts, "get_engine_instance", lambda *_: playback)
+    hass.bus = SimpleNamespace(async_listen_once=Mock())
+    core_tts = ha_tts.SpeechManager(hass, False, "", 300)
+    core_tts.token_to_stream_cleanup = core_tts.memcache_cleanup = SimpleNamespace(schedule=Mock())
+    stream = core_tts.async_create_result_stream(
+        "tts.gpt_live", language="en",
+        options={ha_tts.ATTR_PREFERRED_FORMAT: "wav", ha_tts.ATTR_PREFERRED_SAMPLE_RATE: 24000},
+    )
+    view = ha_tts.TextToSpeechView(core_tts)
+    app = web.Application()
+
+    async def get_audio(request):
+        return await view.get(request, request.match_info["token"])
+
+    app.router.add_get(view.url, get_audio)
+    result = _start_voice(entity)
+    try:
+        async with asyncio.timeout(9), TestClient(TestServer(app), version=HttpVersion10) as http:
+            await ws.started.wait()
+            ws.push("session.input_transcript.delta", delta="Count slowly.")
+            ws.push("session.output_audio.delta", delta=AUDIO)
+            speech = await result
+            turn = turns.take_voice_turn("chat", speech.text)
+            agent = GPTLiveConversationAgent(hass, entity.entry)
+            agent._bind_audio(turns, turn.audio, stream)
+
+            async with http.get(stream.url, headers={"Connection": "close"}) as response:
+                assert response.status == 200
+                first = await response.content.readexactly(44 + len(PCM))
+                assert first[:4] == b"RIFF" and first[44:] == PCM
+                # 2.2 seconds with no audible output, longer than the old 1.2 s cutoff.
+                silence = bytes(9600)  # 200 ms of 24 kHz mono PCM16.
+                for _ in range(11):
+                    await asyncio.sleep(0.2)
+                    if quiet_pcm:
+                        ws.push("session.output_audio.delta", delta=base64.b64encode(silence).decode())
+                assert not ws.close_sent.is_set()
+                second = b"\x00\x08" * 3200
+                ws.push("session.output_audio.delta", delta=base64.b64encode(second).decode())
+                assert await response.read() == (silence * 11 if quiet_pcm else b"") + second
+
+            await asyncio.gather(*hass.background_tasks)
+            assert ws.closed
+            assert [event["type"] for event in ws.sent].count("session.close") == 1
+            assert client.meter.snapshot()["day_voice_seconds"] == 4
+    finally:
+        await manager.async_close_all()
+        await asyncio.gather(*hass.background_tasks, return_exceptions=True)
+        turns.clear()
+
+
 @pytest.mark.parametrize("rate", [16000, 24000, 48000], ids=["esphome-speaker", "native", "hassmic-http"])
 async def test_assist_streams_progress_while_a_tool_is_pending(monkeypatch, rate):
     # Load Core's dependency-free parser without bootstrapping ESPHome.

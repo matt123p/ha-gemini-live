@@ -50,13 +50,13 @@ _FINAL_MEDIA_BUDGET = 1024 * 1024  # Encoded media bytes plus per-event overhead
 _MEDIA_EVENTS = {
     "session.output_audio.delta", "session.input_transcript.delta", "session.output_transcript.delta"
 }
-# shortcut: Live has no end-of-speech event; replace this gap if OpenAI adds one.
-_REPLY_GAP = 1.2
+# shortcut: pauses longer than 3 s can end a reply; use output completion if Live adds it.
+_REPLY_GAP = 3.0
 _DELEGATED_REPLY_GAP = 3.0
 _ABORT_HANDOFF_LIMIT = 3.0
 _DELEGATION_TIMEOUT = 90.0
 _OUTPUT_RMS_FLOOR = 32  # About -60 dBFS in signed PCM16.
-_QUIET_PCM_LIMIT = 57600  # 1.2 s of 24 kHz mono PCM16.
+_QUIET_PCM_LIMIT = int(_REPLY_GAP * 48000)  # 24 kHz mono PCM16 bytes per second.
 _SILENCE_INTERVAL = 0.1
 _SILENCE = base64.b64encode(bytes(4800)).decode("ascii")  # 100 ms of 24 kHz PCM16
 _HISTORY_SCOPES = 32
