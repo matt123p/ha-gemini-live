@@ -1,6 +1,6 @@
 # Gemini Live, GPT Live, GPT Realtime, Qwen Realtime, Amazon Nova Sonic, and ElevenLabs Agents for Home Assistant
 
-[![HACS validation](https://img.shields.io/github/actions/workflow/status/matt123p/ha-gemini-live/validate.yml?branch=main&label=HACS%20validation)](https://github.com/matt123p/ha-gemini-live/actions/workflows/validate.yml)
+[![Validation](https://img.shields.io/github/actions/workflow/status/matt123p/ha-gemini-live/validate.yml?branch=main&label=validation)](https://github.com/matt123p/ha-gemini-live/actions/workflows/validate.yml)
 [![GitHub release](https://img.shields.io/github/v/release/matt123p/ha-gemini-live)](https://github.com/matt123p/ha-gemini-live/releases)
 [![License](https://img.shields.io/github/license/matt123p/ha-gemini-live)](LICENSE)
 
@@ -83,10 +83,19 @@ and assistants for different providers.
 5. Select the matching **Gemini Live** conversation, STT, and TTS entities in
    your Assist pipeline.
 
-On Gemini Live 1, Gemini 4 Live and both Gemini 3.8 Live models, choose a
-locale such as `en-GB` from the **Speech language / region** dropdown for
-spoken replies. Choose **Use Gemini's default** to clear a saved locale. On
-Gemini Live 1 and Gemini 4 Live, enable **Use the extended voice library** and submit the form to load Google's
+In your Assist pipeline, choose the **Speech-to-text** language you speak
+and the **Text-to-speech** language you want to hear. For Hungarian, select
+Hungarian (Hungary) (`hu-HU`) in both. Gemini uses the input language as a
+transcription hint. It can still misidentify speech. If no input language is
+available, Gemini detects it automatically.
+
+Gemini Live 1, Gemini 4 Live and both Gemini 3.8 Live models use the pipeline's
+text-to-speech language for voice replies. Standalone announcements use the
+language of the TTS request. A saved **Speech language / region** overrides
+both. Select **Use Home Assistant language** to clear the override. If no
+reply language is available, Gemini uses its default.
+
+On Gemini Live 1 and Gemini 4 Live, enable **Use the extended voice library** and submit the form to load Google's
 preset voices. After changing the locale, submit to refresh the voice picker,
 then choose a voice and save.
 
@@ -335,7 +344,7 @@ integration and see if it works there first.
 Before installing, you need:
 
 - A working Home Assistant installation with Assist pipeline support.
-- [HACS](https://www.hacs.xyz/) for the recommended installation method.
+- Administrator access to Home Assistant for installation through Marketplace.
 - An API key and available API quota for your chosen provider: Google Gemini,
   OpenAI, QwenCloud, or ElevenLabs Agents. See [Provider setup](#provider-setup)
   for account requirements and API-key instructions.
@@ -354,36 +363,48 @@ terms before sending household audio or entity information.
 
 ## Installation
 
-### HACS
+### Marketplace
 
-Add this repository as a custom repository in HACS:
+> [!NOTE]
+> [Marketplace](https://www.home-assistant.io/integrations/marketplace/#coming-from-hacs)
+> replaced the Home Assistant Community Store (HACS) in Home Assistant 2026.11.
+> If you already installed Gemini Live through HACS, Home Assistant migrates it
+> automatically. You don't need to reinstall it.
 
-1. Open HACS in Home Assistant.
-2. Select the three-dot menu, then **Custom repositories**.
-3. Enter `https://github.com/matt123p/ha-gemini-live`.
-4. Select **Integration** as the category and add the repository.
-5. Find **Gemini Live** in HACS and select **Download**.
-6. Restart Home Assistant when HACS asks you to.
-
-[![Open your Home Assistant instance and open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=matt123p&repository=ha-gemini-live&category=integration)
+1. Go to **Settings > Marketplace** and search for **Gemini Live**.
+2. If it isn't listed, select **Add from link**, enter
+   `https://github.com/matt123p/ha-gemini-live` under **GitHub link**, and
+   select **Add**. If prompted for a type, choose **Integration**.
+3. Open **Gemini Live** and select **Install**.
+4. Review the version, select **Install** to confirm, and restart Home Assistant
+   if prompted.
 
 ### Stable and nightly beta updates
 
-Stable releases are the default. To test changes before the next release,
-open Gemini Live in the Home Assistant Marketplace and select **Include
-pre-releases** from the repository menu. In HACS, enable the repository’s
-disabled **Pre-release** switch entity and turn it on. Restart Home Assistant
-after installing an update.
+Stable releases are the default. Overnight beta builds let you try the latest
+features before the next stable release.
+
+> [!WARNING]
+> Overnight builds may be unstable. Back up Home Assistant before installing
+> a beta or rolling back to an earlier version.
+
+In the Home Assistant Marketplace, open **Gemini Live**, open the three-dot
+menu in the upper-right corner, and select **Include pre-releases**.
+
+<img src="docs/images/include-pre-releases.png" width="360" alt="Marketplace menu with Include pre-releases highlighted below Install another version">
+
+Check **Settings > Updates** for available builds. Restart Home Assistant
+after installing an update if prompted.
+
+**You can downgrade at any time.** In the same Marketplace menu, select
+**Install another version** and choose an earlier build or the latest stable
+release. Turn off pre-releases to stay on stable updates.
 
 The [nightly workflow](https://github.com/matt123p/ha-gemini-live/actions/workflows/nightly-beta.yml)
 checks `main` at 02:17 UTC. It publishes a beta only when the integration has
 changed and the tests and validation pass. Updates may take time to appear.
 Each [beta release](https://github.com/matt123p/ha-gemini-live/releases)
 lists the changes since the previous build and links to its source commit.
-
-To return to stable, turn off pre-releases. Wait for the next stable release
-or use the version picker to install the latest stable version immediately.
-Back up Home Assistant before testing or rolling back a beta.
 
 ### Manual
 
@@ -688,8 +709,9 @@ then inspect **Settings > System > Logs**. Disable the option afterward.
 
 1. Open **Settings > Devices & services**.
 2. Open **Gemini Live** and delete its config entry.
-3. Remove the integration in HACS, or manually delete
-   `custom_components/gemini_live`.
+3. Go to **Settings > Marketplace**, open **Gemini Live**, and select
+   **Uninstall** from the three-dot menu. For a manual installation, delete
+   `custom_components/gemini_live` instead.
 4. Restart Home Assistant.
 
 ## Development

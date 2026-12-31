@@ -111,7 +111,7 @@ from .const import (
     PROVIDER_NOVA,
     PROVIDER_PERSONAPLEX,
     SPEECH_LANGUAGE_MODELS,
-    SUPPORTED_LANGUAGES,
+    GEMINI_SPEECH_LANGUAGES,
     THINKING_LEVELS,
     THINKING_LEVELS_WITH_MINIMAL,
     supports_affective_dialog,
@@ -130,13 +130,6 @@ from .meter import LIMITS, PERIODS, PRICE_KEYS, USAGE_OPTIONS
 _LOGGER = logging.getLogger(__name__)
 _SPEECH_LANGUAGE_TAG = re.compile(r"[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*")
 _GEMINI_DEFAULT_LANGUAGE = "_default"
-_GEMINI_SPEECH_LOCALES = {
-    *SUPPORTED_LANGUAGES,
-    "pt-BR",
-    "pt-PT",
-    "zh-Hans",
-    "zh-Hant",
-}
 
 PROVIDER_SELECTOR = selector.SelectSelector(
     selector.SelectSelectorConfig(
@@ -392,7 +385,7 @@ def _provider_schema(
     model = current.get(CONF_MODEL, default_model)
     if is_gemini and model in SPEECH_LANGUAGE_MODELS:
         language = current.get(CONF_SPEECH_LANGUAGE, "")
-        locales = _GEMINI_SPEECH_LOCALES | {
+        locales = set(GEMINI_SPEECH_LANGUAGES) | {
             voice.language for voice in gemini_voice_catalog or [] if voice.language
         }
         if language:
@@ -405,7 +398,7 @@ def _provider_schema(
             selector.SelectSelectorConfig(
                 options=[
                     selector.SelectOptionDict(
-                        value=_GEMINI_DEFAULT_LANGUAGE, label="Use Gemini's default"
+                        value=_GEMINI_DEFAULT_LANGUAGE, label="Use Home Assistant language"
                     ),
                     *(
                         selector.SelectOptionDict(value=locale, label=locale)

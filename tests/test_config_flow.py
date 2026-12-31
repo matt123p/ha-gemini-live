@@ -409,7 +409,7 @@ async def test_gemini_extended_picker_refreshes_when_speech_locale_changes(
     default_language = _validator(
         no_match["data_schema"], CONF_SPEECH_LANGUAGE
     ).config["options"][0]
-    assert default_language["label"] == "Use Gemini's default"
+    assert default_language["label"] == "Use Home Assistant language"
     form = await flow.async_step_provider(
         no_match["data_schema"]({CONF_SPEECH_LANGUAGE: default_language["value"]})
     )

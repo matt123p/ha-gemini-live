@@ -425,14 +425,21 @@ async def test_announcement_text_is_read_aloud_in_the_configured_voice(monkeypat
         [LiveEvent(audio=pcm), LiveEvent(audio=pcm), LiveEvent(turn_complete=True)]
     )
     entity = _announce_tts(
-        monkeypatch, client, options={"voice": "en-gb-advisor-8", "model": "gemini-live-1"}
+        monkeypatch,
+        client,
+        options={
+            "voice": "en-gb-advisor-8",
+            "model": "gemini-live-1",
+            "speech_language": "en-GB",
+        },
     )
     response = await entity.async_stream_tts_audio(
-        SimpleNamespace(message_gen=_text_gen("Dinner is ready"), options={})
+        SimpleNamespace(message_gen=_text_gen("Dinner is ready"), options={}, language="hu-HU")
     )
     chunks = [chunk async for chunk in response.data_gen]
 
     assert client.sent == ["Dinner is ready"]
+    assert client.configs[0].speech_language == "en-GB"
     assert client.configs[0].voice == "en-gb-advisor-8"
     assert client.configs[0].model == "gemini-live-1"
     assert not client.configs[0].tools
@@ -473,16 +480,18 @@ async def test_announcement_uses_the_satellite_playback_rate(monkeypatch, stream
     options = {"preferred_sample_rate": 48000}
     if streaming:
         response = await entity.async_stream_tts_audio(
-            SimpleNamespace(message_gen=_text_gen("Hello"), options=options)
+            SimpleNamespace(message_gen=_text_gen("Hello"), options=options, language="hu-HU")
         )
         header, *chunks = [chunk async for chunk in response.data_gen]
         assert header == streaming_wav_header(48000)
         assert len(b"".join(chunks)) == 9600
     else:
-        _, data = await entity.async_get_tts_audio("Hello", "en", options)
+        _, data = await entity.async_get_tts_audio("Hello", "hu-HU", options)
         with wave.open(io.BytesIO(data), "rb") as wav:
             assert wav.getframerate() == 48000
             assert wav.getnframes() == 4800
+    assert "hu-HU" in entity.supported_languages
+    assert client.configs[0].speech_language == "hu-HU"
 
 
 @pytest.mark.asyncio

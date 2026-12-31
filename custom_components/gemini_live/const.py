@@ -383,6 +383,16 @@ SUPPORTED_LANGUAGES = [
     "vi",
 ]
 
+# Additional locales for Gemini's Assist speech selectors and voice settings.
+GEMINI_SPEECH_LANGUAGES = [
+    *SUPPORTED_LANGUAGES,
+    "hu-HU",
+    "pt-BR",
+    "pt-PT",
+    "zh-Hans",
+    "zh-Hant",
+]
+
 # Full list of 30 prebuilt voices available for Gemini Live / TTS.
 # Source: https://ai.google.dev/gemini-api/docs/speech-generation
 # Format: (voice_name, gender, description)

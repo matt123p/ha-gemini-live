@@ -81,6 +81,7 @@ from .const import (
     MINIMAL_THINKING_MODELS,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
+    GEMINI_SPEECH_LANGUAGES,
     GEMINI_TURN_STORE_KEY,
     NOVA_SUPPORTED_LANGUAGES,
     OPENAI_SYSTEM_INSTRUCTION,
@@ -644,6 +645,7 @@ class LiveModelSTT(SpeechToTextEntity):
     supported_language_codes = SUPPORTED_LANGUAGES
     supports_search_grounding = False
     uses_openai_live = False
+    uses_assist_languages = False
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the STT entity."""
@@ -712,6 +714,7 @@ class LiveModelSTT(SpeechToTextEntity):
         pipeline_context: Context | None = None,
         tts_token: str | None = None,
         *,
+        tts_language: str | None = None,
         turn_id: str | None = None,
         satellite_id: str | None = None,
     ) -> SpeechResult:
@@ -865,10 +868,14 @@ class LiveModelSTT(SpeechToTextEntity):
             len(live_tools),
             len(base_instruction) + len(tool_instruction),
         )
+        speech_language = config.get(CONF_SPEECH_LANGUAGE, "")
+        if self.uses_assist_languages and not speech_language:
+            speech_language = tts_language or ""
         live_config = LiveConfig(
             model=model,
             voice=voice,
-            speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
+            input_language=(metadata.language or "") if self.uses_assist_languages else "",
+            speech_language=speech_language,
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=(
                 base_instruction if self.uses_openai_live
@@ -1812,10 +1819,11 @@ class LiveModelSTT(SpeechToTextEntity):
         """Run the Live turn in the background so TTS can consume it immediately."""
         turn_id = uuid4().hex[:8] if self.uses_openai_live else None
         result_future: asyncio.Future[SpeechResult] = asyncio.Future()
-        conversation_id, device_id, pipeline_context, tts_token, satellite_id = active_pipeline_context(
-            self.hass,
-            self.entity_id,
-        )
+        # Gemini generates the reply before HA calls the TTS entity.
+        (
+            conversation_id, device_id, pipeline_context, tts_token, satellite_id,
+            tts_language,
+        ) = active_pipeline_context(self.hass, self.entity_id)
         task = self.hass.async_create_background_task(
             self._async_run_audio_stream_sdk(
                 metadata,
@@ -1832,6 +1840,7 @@ class LiveModelSTT(SpeechToTextEntity):
                 device_id,
                 pipeline_context,
                 tts_token,
+                tts_language=tts_language,
                 **({"turn_id": turn_id, "satellite_id": satellite_id} if turn_id else {}),
             ),
             f"{self.integration_name} audio turn",
@@ -1991,6 +2000,8 @@ class GeminiLiveSTT(LiveModelSTT):
     """Stream a Home Assistant voice turn through Gemini Live."""
 
     integration_name = "Gemini Live"
+    uses_assist_languages = True
+    supported_language_codes = GEMINI_SPEECH_LANGUAGES
     transcribe_config_key = CONF_TRANSCRIBE_GEMINI
     default_transcribe = DEFAULT_TRANSCRIBE_GEMINI
     supports_search_grounding = True

@@ -129,7 +129,7 @@ def test_active_pipeline_context_preserves_the_run_context():
         context=source_context,
     )
 
-    conversation_id, device_id, pipeline_context, tts_token, satellite_id = active_pipeline_context(
+    conversation_id, device_id, pipeline_context, tts_token, satellite_id, language = active_pipeline_context(
         _hass_with_pipeline_runs(run),
         "stt.live_model",
     )
@@ -141,6 +141,7 @@ def test_active_pipeline_context_preserves_the_run_context():
     assert pipeline_context.parent_id == "parent-context"
     assert tts_token == "run-1-tts"
     assert satellite_id == "assist_satellite.test"
+    assert language is None
 
 
 @pytest.mark.parametrize("provider_attribute", [False, True])
@@ -166,7 +167,7 @@ def test_active_pipeline_context_matches_stt_event_engine(provider_attribute):
 
     assert active_pipeline_context(
         _hass_with_pipeline_runs(run, other), "stt.live_model"
-    ) == ("conversation-1", "device-1", run.context, "run-1-tts", "assist_satellite.test")
+    ) == ("conversation-1", "device-1", run.context, "run-1-tts", "assist_satellite.test", None)
 
 
 def test_active_pipeline_context_selects_the_most_recent_concurrent_run():
@@ -185,7 +186,9 @@ def test_active_pipeline_context_selects_the_most_recent_concurrent_run():
         device_id="device-2",
     )
 
-    conversation_id, device_id, pipeline_context, tts_token, _satellite_id = active_pipeline_context(
+    older.pipeline.tts_language = "en-GB"
+    newer.pipeline.tts_language = "hu-HU"
+    conversation_id, device_id, pipeline_context, tts_token, _, language = active_pipeline_context(
         _hass_with_pipeline_runs(older, newer),
         "stt.live_model",
     )
@@ -194,6 +197,7 @@ def test_active_pipeline_context_selects_the_most_recent_concurrent_run():
     assert device_id == "device-2"
     assert pipeline_context is newer.context
     assert tts_token == "run-2-tts"
+    assert language == "hu-HU"
 
 
 def test_active_pipeline_context_ignores_finished_and_error_runs(monkeypatch):
@@ -219,7 +223,7 @@ def test_active_pipeline_context_ignores_finished_and_error_runs(monkeypatch):
     assert active_pipeline_context(
         _hass_with_pipeline_runs(finished, failed),
         "stt.live_model",
-    ) == ("temporary-conversation", None, None, None, None)
+    ) == ("temporary-conversation", None, None, None, None, None)
 
 
 def test_active_pipeline_context_rejects_an_invalid_context():
@@ -233,7 +237,7 @@ def test_active_pipeline_context_rejects_an_invalid_context():
     assert active_pipeline_context(
         _hass_with_pipeline_runs(run),
         "stt.live_model",
-    ) == ("conversation-1", "device-1", None, "run-1-tts", "assist_satellite.test")
+    ) == ("conversation-1", "device-1", None, "run-1-tts", "assist_satellite.test", None)
 
 
 def test_typed_tts_token_requires_the_exact_active_assist_run():
@@ -399,6 +403,13 @@ async def test_finish_unblocks_paused_producer_without_queuing_its_chunk():
 
     chunks = [chunk async for chunk in stream.async_chunks()]
     assert chunks == [b"kept"]
+
+
+def test_session_signature_tracks_both_assist_languages():
+    signature = LiveSessionManager._config_signature
+    original = signature(_make_config(input_language="hu", speech_language="en"))
+    assert original != signature(_make_config(input_language="hu-HU", speech_language="en"))
+    assert original != signature(_make_config(input_language="hu", speech_language="hu"))
 
 
 def test_config_signature_changes_when_barge_in_toggles():

@@ -285,6 +285,19 @@ def test_gemini_4_live_uses_fast_mode_with_extended_voice_and_locale(model):
     assert config["tools"][0]["function_declarations"][0]["behavior"] == "BLOCKING"
 
 
+@pytest.mark.parametrize("model", ["gemini-3.8-live", "gemini-4-live"])
+@pytest.mark.parametrize("language", ["hu-HU", "hu", ""])
+def test_input_language_hint_is_independent_of_spoken_reply(model, language):
+    config = _gemini_config(
+        _make_config(model=model, input_language=language, speech_language="en-GB")
+    )
+    expected = {"language_codes": [language]} if language else {}
+    assert config["input_audio_transcription"] == expected
+    assert config["speech_config"]["language_code"] == "en-GB"
+    transcription = types.LiveConnectConfig(**config).input_audio_transcription
+    assert transcription.language_codes == ([language] if language else None)
+
+
 def test_gemini_speech_locale_is_optional_and_gated_by_model():
     for model, language, expected in (
         ("gemini-live-1", "de-DE", {"language_code": "de-DE"}),

@@ -4,6 +4,18 @@ All notable changes to Gemini Live for Home Assistant are documented here.
 
 ## Unreleased
 
+### v1.0.16b2 — Nightly beta
+
+- Gemini Live now uses the Assist **Speech-to-text** language as a
+  transcription hint. You can select Hungarian (Hungary) (`hu-HU`) for both
+  speech recognition and playback. Thanks to
+  [@stvoreczlaszlo](https://github.com/stvoreczlaszlo) for
+  [issue #38](https://github.com/matt123p/ha-gemini-live/issues/38).
+- Gemini Live 1, Gemini 4 Live and both Gemini 3.8 Live models now follow
+  the Assist **Text-to-speech** language for voice replies and the requested
+  language for announcements. A saved **Speech language / region** still
+  takes priority. Select **Use Home Assistant language** to clear it.
+
 ### v1.0.16b1 — Nightly beta
 
 - The [nightly workflow](https://github.com/matt123p/ha-gemini-live/actions/workflows/nightly-beta.yml)

@@ -44,6 +44,7 @@ from .const import (
     ELEVENLABS_SUPPORTED_LANGUAGES,
     GEMINI_LIVE_TTS_PLACEHOLDER,
     GEMINI_SESSION_MANAGER_KEY,
+    GEMINI_SPEECH_LANGUAGES,
     GEMINI_TURN_STORE_KEY,
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
@@ -134,7 +135,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
     integration_domain = DOMAIN
     integration_name = "Gemini Live"
     turn_store_key = GEMINI_TURN_STORE_KEY
-    supported_language_codes = SUPPORTED_LANGUAGES
+    supported_language_codes = GEMINI_SPEECH_LANGUAGES
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the TTS entity."""
@@ -209,7 +210,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
 
         if audio is None and self._should_synthesize(message):
             rate = _preferred_rate(options or {}) or self._default_synthesis_rate
-            chunks = [chunk async for chunk in self._async_synthesize(message, rate)]
+            chunks = [chunk async for chunk in self._async_synthesize(message, rate, language)]
             return "wav", pcm_to_wav(b"".join(chunks), rate)
 
         _LOGGER.debug(
@@ -273,7 +274,8 @@ class GeminiLiveTTS(TextToSpeechEntity):
                 return
             if audio is None and self._should_synthesize(message):
                 rate = preferred_rate or self._default_synthesis_rate
-                async with aclosing(self._async_synthesize(message, rate)) as chunks:
+                language = getattr(request, "language", None)
+                async with aclosing(self._async_synthesize(message, rate, language)) as chunks:
                     first = await anext(chunks)
                     yield streaming_wav_header(rate)
                     yield first
@@ -317,7 +319,9 @@ class GeminiLiveTTS(TextToSpeechEntity):
 
         return await async_create_gemini_client(self.hass, api_key)
 
-    async def _async_synthesize(self, message: str, rate: int) -> AsyncGenerator[bytes]:
+    async def _async_synthesize(
+        self, message: str, rate: int, language: str | None
+    ) -> AsyncGenerator[bytes]:
         """Stream speech for text without a live turn, e.g. an announcement.
 
         Opens a short Gemini Live session with the configured model and voice
@@ -329,7 +333,7 @@ class GeminiLiveTTS(TextToSpeechEntity):
         live_config = LiveConfig(
             model=model,
             voice=config.get(CONF_VOICE, DEFAULT_VOICE),
-            speech_language=config.get(CONF_SPEECH_LANGUAGE, ""),
+            speech_language=config.get(CONF_SPEECH_LANGUAGE) or language or "",
             use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
             system_instruction=ANNOUNCE_SYSTEM_INSTRUCTION,
             transcribe_output=False,
@@ -396,6 +400,7 @@ class GPTRealtimeTTS(GeminiLiveTTS):
 
     can_synthesize_text = False
 
+    supported_language_codes = SUPPORTED_LANGUAGES
     integration_name = "GPT Realtime"
 
 
@@ -403,6 +408,7 @@ class GPTLiveTTS(GeminiLiveTTS):
     """Play native audio produced by the GPT Live turn."""
 
     can_synthesize_text = False
+    supported_language_codes = SUPPORTED_LANGUAGES
     integration_name = "GPT Live"
 
     @property

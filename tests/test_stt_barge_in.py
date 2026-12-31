@@ -810,10 +810,12 @@ async def test_audio_entry_point_forwards_resolved_pipeline_context(
             source_context,
             "tts-token",
             None,
+            "hu-HU",
         ),
     )
 
-    async def fake_run(*args):
+    async def fake_run(*args, tts_language):
+        assert tts_language == "hu-HU"
         captured_contexts.append(args[-2:])
         result = SpeechResult("user request", SpeechResultState.SUCCESS)
         args[9].set_result(result)
@@ -837,9 +839,16 @@ async def test_audio_entry_point_forwards_resolved_pipeline_context(
     assert captured_contexts == [(source_context, "tts-token")]
 
 
-@pytest.mark.parametrize("entity_class", ENTITY_CLASSES)
+@pytest.mark.parametrize(
+    ("entity_class", "override", "expected_reply"),
+    [
+        (GeminiLiveSTT, "", "de-DE"),
+        (GeminiLiveSTT, "en-GB", "en-GB"),
+        (GPTRealtimeSTT, "", ""),
+    ],
+)
 async def test_barge_in_drops_provider_transcript_when_transcription_disabled(
-    entity_class,
+    entity_class, override, expected_reply,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Do not expose an unsolicited provider transcript when disabled."""
@@ -851,6 +860,7 @@ async def test_barge_in_drops_provider_transcript_when_transcription_disabled(
     )
     entry_data = {
         "api_key": "k",
+        "speech_language": override,
         transcribe_key: False,
         CONF_SUPPORT_BARGE_IN: True,
     }
@@ -863,12 +873,14 @@ async def test_barge_in_drops_provider_transcript_when_transcription_disabled(
     # Assistant; pin it so the published turn can be looked up below.
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
-        lambda *_args, **_kwargs: ("conversation-1", None, None, None, None),
+        lambda *_: ("conversation-1", None, None, None, None, "de-DE"),
     )
 
     mic = MicStream()
+    metadata = _metadata()
+    metadata.language = "hu-HU"
     process_task = asyncio.create_task(
-        entity.async_process_audio_stream(_metadata(), mic.chunks())
+        entity.async_process_audio_stream(metadata, mic.chunks())
     )
 
     mic.put(MIC_CHUNK)
@@ -877,6 +889,12 @@ async def test_barge_in_drops_provider_transcript_when_transcription_disabled(
 
     assert scripted_client.captured_config.support_barge_in is True
     assert scripted_client.captured_config.transcribe_output is False
+    if entity_class is GeminiLiveSTT:
+        assert "hu-HU" in entity.supported_languages
+        assert scripted_client.captured_config.input_language == "hu-HU"
+    else:
+        assert not scripted_client.captured_config.input_language
+    assert scripted_client.captured_config.speech_language == expected_reply
     assert result.text == "user request"
 
     session.release_gate.set()

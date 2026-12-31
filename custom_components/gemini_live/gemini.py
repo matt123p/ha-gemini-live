@@ -373,7 +373,9 @@ def _gemini_config(config: LiveConfig) -> dict[str, Any]:
         "response_modalities": ["AUDIO"],
         "speech_config": speech_config,
         "system_instruction": {"parts": [{"text": config.system_instruction}]},
-        "input_audio_transcription": {},
+        "input_audio_transcription": (
+            {"language_codes": [config.input_language]} if config.input_language else {}
+        ),
         "realtime_input_config": {
             # HA already bounds the microphone stream in non-barge-in mode.
             # Mark that activity explicitly rather than detecting speech twice.

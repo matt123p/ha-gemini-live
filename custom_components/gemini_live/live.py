@@ -35,6 +35,7 @@ class LiveConfig:
     backend_context: str = ""
     history_key: tuple[str, str, str | None] | None = None
     speak_typed_input: bool = False
+    input_language: str = ""
 
 
 @dataclass(slots=True)

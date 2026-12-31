@@ -552,7 +552,7 @@ async def test_standard_assist_handoff_closes_live_but_drains_audio_and_preserve
     )
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
-        lambda *_: ("chat", "kitchen", None, None, "assist_satellite.kitchen"),
+        lambda *_: ("chat", "kitchen", None, None, "assist_satellite.kitchen", None),
     )
     assert entity.audio_processing.requires_external_vad
     mic = MicStream()
@@ -740,7 +740,7 @@ def _voice_pipeline(client, monkeypatch, **config):
     _bind_client(entity, client)
     monkeypatch.setattr(
         "gemini_live.stt.active_pipeline_context",
-        lambda *_: ("chat", "kitchen", Context(), None, "assist_satellite.kitchen"),
+        lambda *_: ("chat", "kitchen", Context(), None, "assist_satellite.kitchen", None),
     )
     return hass, entity, manager, turns
 
@@ -1021,7 +1021,7 @@ async def test_assist_interrupts_active_gpt_live_session(monkeypatch, ordering, 
     client, http = _client(old, fresh, **options)
     hass, entity, manager, turns = _voice_pipeline(client, monkeypatch, llm_hass_api=["assist"])
     satellite_id = None if ordering == "browser" else "assist_satellite.kitchen"
-    context = ["old-chat", "kitchen", Context(user_id="alice"), None, satellite_id]
+    context = ["old-chat", "kitchen", Context(user_id="alice"), None, satellite_id, None]
     monkeypatch.setattr("gemini_live.stt.active_pipeline_context", lambda *_: tuple(context))
     call = AsyncMock(return_value={"success": True})
     api = SimpleNamespace(tools=[], api_prompt="", custom_serializer=None, async_call_tool=call)
