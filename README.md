@@ -426,16 +426,6 @@ The final path must contain:
         └── tts.py
 ```
 
-### Reduce ESPHome Assist Satellite Latency
-
-For the lowest response latency on ESPHome Assist satellites, you also need the
-changes from [home-assistant/core#173712](https://github.com/home-assistant/core/pull/173712).
-Without this change, Home Assistant buffers the complete TTS audio stream before
-it starts sending audio to the satellite.
-
-**Good News** - this PR is now in the latest version of Home Assistant.  Just make sure you
-upgrade to the latest version.
-
 ## Configure The Integration
 
 1. In Home Assistant, open **Settings > Devices & services**.
