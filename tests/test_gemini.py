@@ -10,6 +10,7 @@ import pytest
 from google.genai import types
 
 from gemini_live.gemini import (
+    GeminiClientCache,
     GeminiLiveClient,
     GeminiLiveSession,
     GeminiVoice,
@@ -18,6 +19,56 @@ from gemini_live.gemini import (
     async_list_gemini_voices,
 )
 from gemini_live.live import LiveConfig, LiveEvent, LiveTool
+
+
+async def test_client_cache_shares_creation_across_turns(monkeypatch):
+    cache = GeminiClientCache()
+    hass = SimpleNamespace(
+        async_create_task=lambda coro, name: asyncio.create_task(coro, name=name),
+        async_add_executor_job=AsyncMock(),
+    )
+    creating = asyncio.Event()
+    created = asyncio.Event()
+    sdk = SimpleNamespace(aio=SimpleNamespace(aclose=AsyncMock()), close=lambda: None)
+    client = GeminiLiveClient(sdk)
+
+    async def create(_hass, _api_key, _affective_dialog):
+        creating.set()
+        await created.wait()
+        return client
+
+    factory = AsyncMock(side_effect=create)
+    monkeypatch.setattr("gemini_live.gemini.async_create_gemini_client", factory)
+    first_turn = asyncio.create_task(cache.async_get(hass, "key", False))
+    await creating.wait()
+    turn = asyncio.create_task(cache.async_get(hass, "key", False))
+    first_turn.cancel()
+    await asyncio.gather(first_turn, return_exceptions=True)
+    created.set()
+    assert await turn is client
+    assert await cache.async_get(hass, "key", False) is client
+    factory.assert_awaited_once_with(hass, "key", False)
+
+    await cache.async_close(hass)
+    sdk.aio.aclose.assert_awaited_once()
+    hass.async_add_executor_job.assert_awaited_once_with(sdk.close)
+
+
+async def test_client_cache_retries_failures_and_separates_sdk_options(monkeypatch):
+    hass = SimpleNamespace(
+        async_create_task=lambda coro, name: asyncio.create_task(coro, name=name),
+    )
+    cache = GeminiClientCache()
+    standard, beta = object(), object()
+    factory = AsyncMock(side_effect=[RuntimeError("failed"), standard, beta])
+    monkeypatch.setattr("gemini_live.gemini.async_create_gemini_client", factory)
+
+    with pytest.raises(RuntimeError, match="failed"):
+        await cache.async_get(hass, "key", False)
+    assert await cache.async_get(hass, "key", False) is standard
+    assert await cache.async_get(hass, "key", True) is beta
+    assert await cache.async_get(hass, "key", False) is standard
+    assert factory.await_count == 3
 
 
 def _make_config(**overrides) -> LiveConfig:

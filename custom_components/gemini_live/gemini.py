@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
@@ -25,6 +26,9 @@ from .const import (
 )
 from .live import LiveConfig, LiveEvent, LiveTool, LiveToolCall, LiveToolResponse
 from .usage import gemini_usage
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _pcm_rate(mime_type: str | None) -> int | None:
@@ -142,6 +146,41 @@ def _list_gemini_voices(api_key: str) -> list[GeminiVoice]:
     return sorted(voices.values(), key=lambda voice: (voice.name.casefold(), voice.id))
 
 
+class GeminiClientCache:
+    """Share SDK clients across voice and text turns of one config entry."""
+
+    def __init__(self) -> None:
+        self._clients: dict[tuple[str, bool], asyncio.Task[GeminiLiveClient]] = {}
+
+    async def async_get(
+        self, hass: Any, api_key: str, affective_dialog: bool
+    ) -> GeminiLiveClient:
+        """Share in-flight creation and retry after a failed attempt."""
+        key = (api_key, affective_dialog)
+        task = self._clients.get(key)
+        if task is None or (
+            task.done() and (task.cancelled() or task.exception() is not None)
+        ):
+            task = hass.async_create_task(
+                async_create_gemini_client(hass, api_key, affective_dialog),
+                "create Gemini SDK client",
+            )
+            self._clients[key] = task
+        # Cancelling one turn must not cancel another turn's client.
+        return await asyncio.shield(task)
+
+    async def async_close(self, hass: Any) -> None:
+        """Release the SDK transports after the entry's sessions have closed."""
+        clients = await asyncio.gather(*self._clients.values(), return_exceptions=True)
+        self._clients.clear()
+        for client in clients:
+            if isinstance(client, GeminiLiveClient):
+                try:
+                    await client.async_close(hass)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Error closing Gemini SDK client", exc_info=True)
+
+
 class GeminiLiveClient:
     """Create normalized sessions backed by the Google Gen AI SDK."""
 
@@ -150,6 +189,13 @@ class GeminiLiveClient:
 
     def connect(self, config: LiveConfig) -> _GeminiConnect:
         return _GeminiConnect(self._client, config)
+
+    async def async_close(self, hass: Any) -> None:
+        """Close both Google SDK transports."""
+        try:
+            await self._client.aio.aclose()
+        finally:
+            await hass.async_add_executor_job(self._client.close)
 
 
 class _GeminiConnect:

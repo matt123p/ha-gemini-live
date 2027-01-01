@@ -36,7 +36,7 @@ from homeassistant.helpers.issue_registry import (
 )
 
 from .compat import supports_tts_interruption
-from .gemini import GeminiLiveClient, async_create_gemini_client
+from .gemini import GeminiLiveClient
 from .live import LiveConfig, LiveTool, LiveToolCall, LiveToolResponse
 from .const import (
     CONF_API_KEY,
@@ -80,6 +80,7 @@ from .const import (
     MINIMAL_THINKING_LEVEL,
     MINIMAL_THINKING_MODELS,
     GEMINI_LIVE_TTS_PLACEHOLDER,
+    GEMINI_CLIENT_CACHE_KEY,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_SPEECH_LANGUAGES,
     GEMINI_TURN_STORE_KEY,
@@ -2007,14 +2008,12 @@ class GeminiLiveSTT(LiveModelSTT):
     supports_search_grounding = True
 
     async def _async_create_client(self, api_key: str) -> GeminiLiveClient:
-        """Create the Gemini provider adapter."""
-        affective_dialog = bool(
-            {**self.entry.data, **self.entry.options}.get(
-                CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG
-            )
-        )
-        return await async_create_gemini_client(
-            self.hass, api_key, affective_dialog=affective_dialog
+        """Reuse the Gemini SDK client for this entry."""
+        entry_data = self.hass.data[self.integration_domain][self.entry.entry_id]
+        return await entry_data[GEMINI_CLIENT_CACHE_KEY].async_get(
+            self.hass,
+            api_key,
+            affective_dialog=bool(entry_data.get(CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG)),
         )
 
     @staticmethod

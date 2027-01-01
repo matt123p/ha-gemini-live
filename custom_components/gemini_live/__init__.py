@@ -17,9 +17,11 @@ from .const import (
     ELEVENLABS_CACHE_KEY,
     ELEVENLABS_CACHE_SAVE_KEY,
     ELEVENLABS_CACHE_STORE_KEY,
+    GEMINI_CLIENT_CACHE_KEY,
     GEMINI_SESSION_MANAGER_KEY,
     GEMINI_TURN_STORE_KEY,
     PROVIDER_ELEVENLABS,
+    PROVIDER_GEMINI,
     PROVIDER_OPENAI_LIVE,
 )
 from .elevenlabs import (
@@ -29,6 +31,7 @@ from .elevenlabs import (
     async_delete_tools,
     async_update_agent,
 )
+from .gemini import GeminiClientCache
 from .meter import UsageMeter, usage_store
 from .openai_live import OpenAILiveSessionManager
 from .runtime import LiveSessionManager, TurnStore
@@ -62,6 +65,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         GEMINI_SESSION_MANAGER_KEY: session_manager,
         GEMINI_TURN_STORE_KEY: TurnStore(),
     }
+    if config.get(CONF_PROVIDER, PROVIDER_GEMINI) == PROVIDER_GEMINI:
+        hass.data[DOMAIN][entry.entry_id][GEMINI_CLIENT_CACHE_KEY] = GeminiClientCache()
 
     if config.get(CONF_PROVIDER) == PROVIDER_ELEVENLABS:
         store = _elevenlabs_store(hass, entry.entry_id)
@@ -95,6 +100,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         entry_data = hass.data[DOMAIN][entry.entry_id]
         await entry_data[GEMINI_SESSION_MANAGER_KEY].async_close_all()
+        if cache := entry_data.get(GEMINI_CLIENT_CACHE_KEY):
+            await cache.async_close(hass)
         entry_data[GEMINI_TURN_STORE_KEY].clear()
         meter = entry_data[GEMINI_SESSION_MANAGER_KEY].meter
         await meter.store.async_save(meter.data)
