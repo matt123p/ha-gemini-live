@@ -1170,3 +1170,92 @@ async def test_no_speech_after_the_microphone_closed_is_not_an_error(entity_clas
     session.release_gate.set()
     result = await asyncio.wait_for(run_task, 5)
     assert result.result is SpeechResultState.SUCCESS and result.text is None
+
+
+@pytest.mark.parametrize(
+    ("second_word", "second_pipeline", "should_preconnect"),
+    [
+        ("no_wake_word", "Local", True),
+        ("Hey Jarvis", "Gemini", True),
+        ("Hey Jarvis", "Local", False),
+        ("Hey Jarvis", "unavailable", False),
+    ],
+)
+async def test_gemini_wake_word_preconnect(
+    monkeypatch, second_word, second_pipeline, should_preconnect
+):
+    hass = FakeHass()
+    entity, manager, _ = _make_entity(
+        hass,
+        {"api_key": "k", CONF_LLM_HASS_API: []},
+        GeminiLiveSTT,
+    )
+    listeners = []
+
+    def listen(event_type, listener, *, event_filter):
+        listeners.append((event_type, listener, event_filter))
+        return listeners.clear
+
+    hass.bus = SimpleNamespace(async_listen=listen)
+    await entity.async_added_to_hass()
+    assert listeners == [("state_changed", entity._async_wake_word_changed, entity._is_wake_word_change)]
+    session = ScriptedSession(False)
+    client = ScriptedClient(session)
+    _bind_client(entity, client)
+    registry = SimpleNamespace(async_get=lambda _: SimpleNamespace(device_id="kitchen"))
+    monkeypatch.setattr("gemini_live.stt.entity_registry.async_get", lambda _: registry)
+    from homeassistant.components.assist_satellite.const import DATA_COMPONENT
+
+    states = {
+        "select.wake_word_2": second_word,
+        "select.pipeline": "Gemini",
+        "select.pipeline_2": second_pipeline,
+    }
+    hass.states = SimpleNamespace(
+        get=lambda key: SimpleNamespace(state=states[key]),
+        is_state=lambda key, value: states.get(key) == value,
+    )
+    satellite = SimpleNamespace(
+        _resolve_pipeline=lambda: "pipeline",
+        get_wake_word_entity=lambda i: "select.wake_word_2" if i == 1 else None,
+        get_pipeline_entity=lambda i: ["select.pipeline", "select.pipeline_2"][i],
+    )
+    hass.data[DATA_COMPONENT] = SimpleNamespace(get_entity=lambda _: satellite)
+    monkeypatch.setattr(
+        "gemini_live.stt.entity_registry.async_entries_for_device",
+        lambda *_: [SimpleNamespace(domain="assist_satellite", entity_id="assist_satellite.kitchen")],
+    )
+    pipeline = SimpleNamespace(stt_engine="stt.other", stt_language="de", tts_language="de-DE")
+    monkeypatch.setattr(
+        "homeassistant.components.assist_pipeline.async_get_pipeline", lambda *_: pipeline
+    )
+    state = SimpleNamespace(
+        state="now", attributes={"event_types": ["detected"], "event_type": "detected"}
+    )
+    data = {"entity_id": "event.kitchen_wake_word", "new_state": state, "old_state": None}
+    event = SimpleNamespace(data=data, context=Context())
+    assert not entity._is_wake_word_change(data)
+    data["old_state"] = SimpleNamespace(state="before")
+    assert not entity._is_wake_word_change(data)
+    state.attributes["event_types"] = ["detected", "answered_elsewhere", "no_speech"]
+    data["old_state"] = SimpleNamespace(state="unavailable")
+    assert not entity._is_wake_word_change(data)
+    data["old_state"] = SimpleNamespace(state="unknown")
+    assert entity._is_wake_word_change(data)
+    await entity._async_wake_word_changed(event)
+    await asyncio.sleep(0)
+    assert client.connect_count == 0
+    pipeline.stt_engine = entity.entity_id
+    await entity._async_wake_word_changed(event)
+    if not should_preconnect:
+        await asyncio.sleep(0)
+        assert client.connect_count == 0
+        await manager.async_close_all()
+        return
+    await _wait_until(lambda: client.connect_count == 1)
+    assert session.sent_audio == []
+    assert client.captured_config.speech_language == "de-DE"
+    state.attributes["event_type"] = "answered_elsewhere"
+    await entity._async_wake_word_changed(event)
+    assert client.close_count == 1
+    await manager.async_close_all()

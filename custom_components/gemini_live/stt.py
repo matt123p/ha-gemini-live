@@ -24,9 +24,14 @@ from homeassistant.components.stt import (
     SpeechToTextEntity,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_LLM_HASS_API
-from homeassistant.core import Context, HomeAssistant
-from homeassistant.helpers import chat_session, llm
+from homeassistant.const import (
+    CONF_LLM_HASS_API,
+    EVENT_STATE_CHANGED,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import Context, Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.helpers import chat_session, entity_registry, llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.issue_registry import (
@@ -118,6 +123,7 @@ from .sounds import (
 from .device import entry_device_info
 from .runtime import (
     AudioStream,
+    LiveSessionManager,
     PipelineTurn,
     TextStream,
     active_pipeline_context,
@@ -643,6 +649,7 @@ class LiveModelSTT(SpeechToTextEntity):
     default_transcribe = True
     default_system_instruction = DEFAULT_SYSTEM_INSTRUCTION
     supported_language_codes = SUPPORTED_LANGUAGES
+    supports_wake_word_preconnect = False
     supports_search_grounding = False
     uses_openai_live = False
     uses_assist_languages = False
@@ -696,6 +703,139 @@ class LiveModelSTT(SpeechToTextEntity):
             prefers_auto_gain_enabled=True,
             prefers_noise_reduction_enabled=True,
         )
+
+    async def _async_build_live_config(
+        self,
+        config: dict,
+        model: str,
+        voice: str,
+        custom_instruction: str,
+        transcribe_output: bool,
+        encourage_web_search: bool,
+        support_barge_in: bool,
+        language: str | None,
+        device_id: str | None,
+        pipeline_context: Context | None,
+        *,
+        tts_language: str | None = None,
+        conversation_id: str | None = None,
+    ) -> tuple[llm.APIInstance | None, LiveConfig]:
+        """Build the same provider setup for preconnects and real turns."""
+        llm_api: llm.APIInstance | None = None
+        ha_tools: list[llm.Tool] = []
+        base_instruction = custom_instruction or self.default_system_instruction
+        tool_instruction = ""
+        sound_responses_enabled = bool(
+            config.get(CONF_ENABLE_SOUND_RESPONSES, DEFAULT_ENABLE_SOUND_RESPONSES)
+        )
+        only_after_question = follow_up_only_after_question(config)
+        if self.uses_openai_live:
+            only_after_question &= openai_live_follow_up_enabled(config)
+        api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
+
+        if api_ids:
+            try:
+                llm_api = await _async_load_selected_llm_apis(
+                    self.hass,
+                    api_ids,
+                    llm.LLMContext(
+                        platform=self.integration_domain,
+                        context=(
+                            pipeline_context
+                            if pipeline_context is not None
+                            else Context()
+                        ),
+                        language=language or "en",
+                        assistant="conversation",
+                        device_id=device_id,
+                    ),
+                )
+                ha_tools = llm_api.tools
+
+                tool_instruction = _add_search_tool_instruction(
+                    llm_api.api_prompt,
+                    ha_tools,
+                    not self.uses_openai_live and encourage_web_search
+                    and not self.supports_search_grounding,
+                )
+                _LOGGER.debug(
+                    "Loaded selected Home Assistant LLM APIs with %d tools",
+                    len(ha_tools),
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Could not load selected Home Assistant LLM APIs %s: %s. "
+                    "Tools will be unavailable.",
+                    api_ids,
+                    exc,
+                )
+        else:
+            _LOGGER.debug("No Home Assistant LLM APIs selected")
+
+        if self.supports_search_grounding:
+            tool_instruction = _add_search_tool_instruction(
+                tool_instruction,
+                [],
+                encourage_web_search,
+                native_search_grounding=True,
+            )
+        tool_instruction = _add_end_conversation_instruction(
+            tool_instruction,
+            enable_sound_responses=sound_responses_enabled,
+            keep_listening=only_after_question,
+        )
+
+        live_tools = _add_end_conversation_tool(
+            _format_tools_for_live(
+                ha_tools,
+                llm_api.custom_serializer,
+                encourage_web_search and not self.supports_search_grounding,
+            )
+            if llm_api
+            else [],
+            enable_sound_responses=sound_responses_enabled,
+            keep_listening=only_after_question,
+        )
+        _LOGGER.debug(
+            "Exposing %d tools to the live model: %s",
+            len(live_tools),
+            [definition.name for definition in live_tools],
+        )
+
+        speech_language = config.get(CONF_SPEECH_LANGUAGE, "")
+        if self.uses_assist_languages and not speech_language:
+            speech_language = tts_language or ""
+        live_config = LiveConfig(
+            model=model,
+            voice=voice,
+            input_language=(language or "") if self.uses_assist_languages else "",
+            speech_language=speech_language,
+            use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
+            system_instruction=(
+                base_instruction if self.uses_openai_live
+                else f"{base_instruction}\n\n{tool_instruction.lstrip()}"
+            ),
+            backend_context=tool_instruction if self.uses_openai_live else "",
+            history_key=voice_history_key(
+                conversation_id or "", device_id, getattr(pipeline_context, "user_id", None)
+            ) if self.uses_openai_live else None,
+            tools=live_tools,
+            transcribe_output=transcribe_output,
+            support_barge_in=support_barge_in,
+            affective_dialog=bool(
+                {**self.entry.data, **self.entry.options}.get(
+                    CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG
+                )
+            ),
+            search_grounding=(self.supports_search_grounding and encourage_web_search),
+            thinking_level=config.get(
+                CONF_THINKING_LEVEL,
+                MINIMAL_THINKING_LEVEL
+                if model in MINIMAL_THINKING_MODELS
+                else DEFAULT_THINKING_LEVEL,
+            ),
+        )
+        return llm_api, live_config
 
     async def _async_run_audio_stream_sdk(
         self,
@@ -756,10 +896,6 @@ class LiveModelSTT(SpeechToTextEntity):
             device_id,
         )
 
-        llm_api: llm.APIInstance | None = None
-        ha_tools: list[llm.Tool] = []
-        base_instruction = custom_instruction or self.default_system_instruction
-        tool_instruction = ""
         config = {**self.entry.data, **self.entry.options}
         response_inactivity_timeout = float(
             config.get(CONF_RESPONSE_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT)
@@ -789,117 +925,17 @@ class LiveModelSTT(SpeechToTextEntity):
                     f"{threshold:.3f}%" if threshold is not None else "bypassed",
                     sensitivity,
                 )
-        api_ids = config.get(CONF_LLM_HASS_API, [llm.LLM_API_ASSIST])
-
-        if api_ids:
-            try:
-                llm_api = await _async_load_selected_llm_apis(
-                    self.hass,
-                    api_ids,
-                    llm.LLMContext(
-                        platform=self.integration_domain,
-                        context=(
-                            pipeline_context
-                            if pipeline_context is not None
-                            else Context()
-                        ),
-                        language=metadata.language or "en",
-                        assistant="conversation",
-                        device_id=device_id,
-                    ),
-                )
-                ha_tools = llm_api.tools
-
-                tool_instruction = _add_search_tool_instruction(
-                    llm_api.api_prompt,
-                    ha_tools,
-                    not self.uses_openai_live and encourage_web_search
-                    and not self.supports_search_grounding,
-                )
-                _LOGGER.debug(
-                    "Loaded selected Home Assistant LLM APIs with %d tools",
-                    len(ha_tools),
-                )
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.warning(
-                    "Could not load selected Home Assistant LLM APIs %s: %s. "
-                    "Tools will be unavailable.",
-                    api_ids,
-                    exc,
-                )
-        else:
-            _LOGGER.debug("No Home Assistant LLM APIs selected")
-
-        if self.supports_search_grounding:
-            tool_instruction = _add_search_tool_instruction(
-                tool_instruction,
-                [],
-                encourage_web_search,
-                native_search_grounding=True,
-            )
-        tool_instruction = _add_end_conversation_instruction(
-            tool_instruction,
-            enable_sound_responses=sound_responses_enabled,
-            keep_listening=only_after_question,
+        llm_api, live_config = await self._async_build_live_config(
+            config, model, voice, custom_instruction, transcribe_output,
+            encourage_web_search, support_barge_in, metadata.language,
+            device_id, pipeline_context, tts_language=tts_language,
+            conversation_id=conversation_id,
         )
-
-        live_tools = _add_end_conversation_tool(
-            _format_tools_for_live(
-                ha_tools,
-                llm_api.custom_serializer,
-                encourage_web_search and not self.supports_search_grounding,
-            )
-            if llm_api
-            else [],
-            enable_sound_responses=sound_responses_enabled,
-            keep_listening=only_after_question,
-        )
-        _LOGGER.debug(
-            "Exposing %d tools to the live model: %s",
-            len(live_tools),
-            [definition.name for definition in live_tools],
-        )
-
-        _LOGGER.warning("[turn=%s] creating provider client", turn_id)
-        client = await self._async_create_client(api_key)
-        _LOGGER.warning(
-            "[turn=%s] provider client created tool_count=%d system_instruction_chars=%d",
-            turn_id,
-            len(live_tools),
-            len(base_instruction) + len(tool_instruction),
-        )
-        speech_language = config.get(CONF_SPEECH_LANGUAGE, "")
-        if self.uses_assist_languages and not speech_language:
-            speech_language = tts_language or ""
-        live_config = LiveConfig(
-            model=model,
-            voice=voice,
-            input_language=(metadata.language or "") if self.uses_assist_languages else "",
-            speech_language=speech_language,
-            use_extended_voices=config.get(CONF_USE_EXTENDED_VOICES, False),
-            system_instruction=(
-                base_instruction if self.uses_openai_live
-                else f"{base_instruction}\n\n{tool_instruction.lstrip()}"
-            ),
-            backend_context=tool_instruction if self.uses_openai_live else "",
-            history_key=voice_history_key(
-                conversation_id, device_id, getattr(pipeline_context, "user_id", None)
-            ) if self.uses_openai_live else None,
-            tools=live_tools,
-            transcribe_output=transcribe_output,
-            support_barge_in=support_barge_in,
-            affective_dialog=bool(
-                {**self.entry.data, **self.entry.options}.get(
-                    CONF_AFFECTIVE_DIALOG, DEFAULT_AFFECTIVE_DIALOG
-                )
-            ),
-            search_grounding=(self.supports_search_grounding and encourage_web_search),
-            thinking_level=config.get(
-                CONF_THINKING_LEVEL,
-                MINIMAL_THINKING_LEVEL
-                if model in MINIMAL_THINKING_MODELS
-                else DEFAULT_THINKING_LEVEL,
-            ),
+        live_tools = live_config.tools
+        preconnect = self.supports_wake_word_preconnect and device_id is not None
+        client = (
+            (lambda: self._async_create_client(api_key))
+            if preconnect else await self._async_create_client(api_key)
         )
 
         _LOGGER.warning(
@@ -1083,7 +1119,7 @@ class LiveModelSTT(SpeechToTextEntity):
                 "estimated_playout_end": (
                     response_audio_stream.estimated_playout_end if retain_during_playback else None
                 ),
-            } if self.uses_openai_live else {}),
+            } if self.uses_openai_live else {"device_id": device_id} if preconnect else {}),
         ) as session:
             _clear_api_issues(self.hass, self.entry, self.integration_domain)
             _LOGGER.warning(
@@ -2004,7 +2040,140 @@ class GeminiLiveSTT(LiveModelSTT):
     supported_language_codes = GEMINI_SPEECH_LANGUAGES
     transcribe_config_key = CONF_TRANSCRIBE_GEMINI
     default_transcribe = DEFAULT_TRANSCRIBE_GEMINI
+    supports_wake_word_preconnect = True
     supports_search_grounding = True
+
+    @property
+    def _session_manager(self) -> LiveSessionManager:
+        return self.hass.data[self.integration_domain][self.entry.entry_id][
+            self.session_manager_key
+        ]
+
+    async def async_added_to_hass(self) -> None:
+        """Watch for wake-word events as soon as the STT entity is active."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self.hass.bus.async_listen(
+                EVENT_STATE_CHANGED,
+                self._async_wake_word_changed,
+                event_filter=self._is_wake_word_change,
+            )
+        )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Release speculative connections when the STT entity is removed."""
+        await self._session_manager.async_close_prewarms()
+        await super().async_will_remove_from_hass()
+
+    @staticmethod
+    @callback
+    def _is_wake_word_change(data: EventStateChangedData) -> bool:
+        """Filter out unrelated state changes before dispatching the listener."""
+        state = data["new_state"]
+        previous = data["old_state"]
+        return (
+            data["entity_id"].startswith("event.")
+            and state is not None
+            and previous is not None
+            # Reconnecting event entities republish their last detection.
+            and previous.state != STATE_UNAVAILABLE
+            and previous.state != state.state
+            and (types := state.attributes.get("event_types")) is not None
+            and "detected" in types
+            and ("answered_elsewhere" in types or "no_speech" in types)
+            and state.attributes.get("event_type")
+            in ("detected", "answered_elsewhere", "rejected", "no_speech")
+        )
+
+    async def _async_wake_word_changed(self, event: Event[EventStateChangedData]) -> None:
+        entity_id = event.data["entity_id"]
+        registry = entity_registry.async_get(self.hass)
+        entity = registry.async_get(entity_id)
+        if entity is None or not (device_id := entity.device_id):
+            return
+        manager = self._session_manager
+        if event.data["new_state"].attributes["event_type"] != "detected":
+            await manager.async_discard_prewarm(device_id)
+            return
+        config = {**self.entry.data, **self.entry.options}
+        if not (api_key := config.get(CONF_API_KEY)) or manager.has_device_session(device_id):
+            return
+        languages = self._prewarm_languages(registry, device_id)
+        if languages is None:
+            return
+
+        language, tts_language = languages
+
+        async def connect_config() -> tuple[GeminiLiveClient, LiveConfig]:
+            _, live_config = await self._async_build_live_config(
+                config,
+                config.get(CONF_MODEL),
+                config.get(CONF_VOICE),
+                config.get(CONF_SYSTEM_INSTRUCTION, ""),
+                bool(config.get(self.transcribe_config_key, self.default_transcribe)),
+                bool(config.get(CONF_SEARCH_GROUNDING, DEFAULT_SEARCH_GROUNDING)),
+                self._effective_support_barge_in(),
+                language,
+                device_id,
+                event.context,
+                tts_language=tts_language,
+            )
+            client = await self._async_create_client(api_key)
+            return client, live_config
+
+        manager.async_prewarm_device(device_id, connect_config)
+
+    def _has_ambiguous_pipeline(self, satellite: Any) -> bool:
+        """ESPHome selects the pipeline by phrase only after the detection event."""
+        get_word = getattr(satellite, "get_wake_word_entity", None)
+        if get_word is None:
+            return False
+        get_pipeline = getattr(satellite, "get_pipeline_entity", None)
+        index = 1
+        while word_id := get_word(index):
+            # ESPHome exposes unused wake-word slots as no_wake_word.
+            if not self.hass.states.is_state(word_id, "no_wake_word"):
+                if get_pipeline is None:
+                    return True
+                first_id, other_id = get_pipeline(0), get_pipeline(index)
+                if not first_id or not other_id:
+                    return True
+                first = self.hass.states.get(first_id)
+                if (
+                    first is None
+                    or first.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+                    or not self.hass.states.is_state(other_id, first.state)
+                ):
+                    return True
+            index += 1
+        return False
+
+    def _prewarm_languages(
+        self, registry: entity_registry.EntityRegistry, device_id: str
+    ) -> tuple[str | None, str | None] | None:
+        """Resolve the same Assist pipeline that the satellite will use."""
+        from homeassistant.components.assist_pipeline import async_get_pipeline  # noqa: PLC0415
+        from homeassistant.components.assist_satellite.const import DATA_COMPONENT  # noqa: PLC0415
+        from homeassistant.exceptions import HomeAssistantError  # noqa: PLC0415
+
+        component = self.hass.data.get(DATA_COMPONENT)
+        if component is None:
+            return None
+        for entry in entity_registry.async_entries_for_device(registry, device_id):
+            if entry.domain != "assist_satellite":
+                continue
+            satellite = component.get_entity(entry.entity_id)
+            if satellite is None:
+                continue
+            try:
+                if self._has_ambiguous_pipeline(satellite):
+                    return None
+                pipeline = async_get_pipeline(self.hass, satellite._resolve_pipeline())
+            except (HomeAssistantError, KeyError, RuntimeError, AttributeError):
+                return None
+            if pipeline.stt_engine == self.entity_id:
+                return pipeline.stt_language, pipeline.tts_language
+        return None
 
     async def _async_create_client(self, api_key: str) -> GeminiLiveClient:
         """Create the Gemini provider adapter."""
