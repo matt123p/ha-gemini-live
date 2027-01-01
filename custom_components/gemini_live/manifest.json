@@ -1,8 +1,12 @@
 {
   "domain": "gemini_live",
   "name": "Gemini Live",
-  "after_dependencies": ["assist_pipeline"],
-  "codeowners": ["@matt123p"],
+  "after_dependencies": [
+    "assist_pipeline"
+  ],
+  "codeowners": [
+    "@matt123p"
+  ],
   "config_flow": true,
   "documentation": "https://github.com/matt123p/ha-gemini-live",
   "integration_type": "service",
@@ -13,5 +17,5 @@
     "google-genai>=2.25.0",
     "msgpack==1.1.2"
   ],
-  "version": "1.0.15"
+  "version": "1.0.16b2"
 }
