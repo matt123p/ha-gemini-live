@@ -106,6 +106,15 @@ Your account and region need access to the selected Live model. See Google's
 The [official Gemini integration](#recommended-set-up-both-integrations) can
 also be useful for checking the key and Home Assistant control first.
 
+When an Assist satellite using Gemini Live reports a wake word, the integration
+automatically opens a connection to reduce response latency. The satellite must
+expose an event entity with `detected` and either `answered_elsewhere` or
+`no_speech`. If ESPHome wake words can select different pipelines, the integration
+waits for the normal voice turn. Even a false detection can send session settings
+and tool definitions to Gemini. Microphone audio starts with the normal voice
+turn. Only a turn from the same device with matching settings can claim the
+connection. Unused connections expire after 8 seconds.
+
 ### OpenAI GPT Realtime setup
 
 1. Follow Home Assistant's [OpenAI API-key and billing instructions](https://www.home-assistant.io/integrations/openai_conversation/#prerequisites).

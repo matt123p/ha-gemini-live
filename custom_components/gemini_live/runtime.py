@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 import hashlib
@@ -316,6 +316,16 @@ class _LiveConnection:
     config_signature: str
     turn_complete: bool = False
     follow_up_profile: SpeechProfile | None = None
+    device_id: str | None = None
+
+
+@dataclass(slots=True)
+class _Prewarm:
+    """A connection reserved for the next turn from a device."""
+
+    task: asyncio.Task[_LiveConnection | None]
+    deadline: float
+    expiry: asyncio.TimerHandle
 
 
 class LiveSessionManager:
@@ -338,13 +348,138 @@ class LiveSessionManager:
         self._cleanup_registered: set[str] = set()
         self._active_turn_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._prewarm_tasks: dict[str, _Prewarm] = {}
+        self._prewarm_cleanup: set[asyncio.Task[None]] = set()
+
+    def has_device_session(self, device_id: str) -> bool:
+        """Check whether the device already has a reusable connection."""
+        return any(
+            connection.device_id == device_id
+            and conversation_id not in self._completed_conversations
+            and conversation_id not in self._sessions_to_retire
+            and self._is_open(connection.session)
+            for conversation_id, connection in self._connections.items()
+        )
+
+    def async_prewarm_device(
+        self,
+        device_id: str,
+        connect_coro_factory: Callable[
+            [], Awaitable[tuple[LiveClient, LiveConfig]]
+        ],
+        ttl: float = 8.0,
+    ) -> None:
+        """Start a speculative connection without sending any turn data."""
+        if device_id in self._prewarm_tasks:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + ttl
+
+        async def connect() -> _LiveConnection | None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    if self.meter and not self.meter.duration_billed:
+                        self.meter.check()
+                    client, config = await connect_coro_factory()
+                    return await self._async_connect(
+                        client,
+                        config,
+                        self._config_signature(config),
+                        device_id,
+                    )
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug(
+                    "Could not preconnect for device %s", device_id, exc_info=True
+                )
+                return None
+
+        task = loop.create_task(connect(), name=f"live-model preconnect {device_id}")
+        expiry = loop.call_at(deadline, self._discard_prewarm_in_background, device_id)
+        self._prewarm_tasks[device_id] = _Prewarm(task, deadline, expiry)
+
+    def _pop_prewarm(self, device_id: str) -> _Prewarm | None:
+        slot = self._prewarm_tasks.pop(device_id, None)
+        if slot is not None:
+            slot.expiry.cancel()
+        return slot
+
+    async def async_discard_prewarm(self, device_id: str) -> None:
+        """Cancel an unused connection attempt or close its open session."""
+        if slot := self._pop_prewarm(device_id):
+            await self._async_close_prewarm(device_id, slot)
+
+    async def _async_close_prewarm(self, device_id: str, slot: _Prewarm) -> None:
+        slot.task.cancel()
+        (connection,) = await asyncio.gather(slot.task, return_exceptions=True)
+        if isinstance(connection, _LiveConnection):
+            await self._async_exit(connection, device_id)
+
+    def _discard_prewarm_in_background(self, device_id: str) -> None:
+        if slot := self._pop_prewarm(device_id):
+            self._schedule_prewarm_cleanup(device_id, slot)
+
+    def _schedule_prewarm_cleanup(self, device_id: str, slot: _Prewarm) -> None:
+        task = asyncio.create_task(self._async_close_prewarm(device_id, slot))
+        self._prewarm_cleanup.add(task)
+        task.add_done_callback(self._prewarm_cleanup.discard)
+
+    async def _async_take_prewarm(
+        self, device_id: str, signature: str
+    ) -> _LiveConnection | None:
+        if (slot := self._prewarm_tasks.get(device_id)) is None:
+            return None
+        if asyncio.get_running_loop().time() >= slot.deadline:
+            self._discard_prewarm_in_background(device_id)
+            return None
+        self._pop_prewarm(device_id)
+        try:
+            # A stalled speculative handshake must not block a real turn for the TTL.
+            async with asyncio.timeout(1.0):
+                connection = await asyncio.shield(slot.task)
+        except TimeoutError:
+            self._schedule_prewarm_cleanup(device_id, slot)
+            return None
+        except asyncio.CancelledError:
+            self._schedule_prewarm_cleanup(device_id, slot)
+            raise
+        if connection is None:
+            return None
+        if (
+            asyncio.get_running_loop().time() < slot.deadline
+            and connection.config_signature == signature
+            and self._is_open(connection.session)
+        ):
+            _LOGGER.debug("Reusing wake-word preconnect for device %s", device_id)
+            return connection
+        self._schedule_prewarm_cleanup(device_id, slot)
+        return None
+
+    async def _async_connect(
+        self,
+        client: LiveClient,
+        config: LiveConfig,
+        signature: str,
+        device_id: str | None,
+    ) -> _LiveConnection:
+        context_manager = client.connect(config)
+        session = await context_manager.__aenter__()
+        if self.meter and not self.meter.duration_billed:
+            self.meter.add(connections=1)
+        return _LiveConnection(
+            context_manager=context_manager,
+            session=session,
+            config_signature=signature,
+            device_id=device_id,
+        )
 
     @asynccontextmanager
     async def acquire(
         self,
         conversation_id: str,
-        client: LiveClient,
+        client: LiveClient | Callable[[], Awaitable[LiveClient]],
         config: LiveConfig,
+        *,
+        device_id: str | None = None,
     ) -> AsyncIterator[LiveSession]:
         """Yield the conversation's open session, reconnecting when necessary."""
         signature = self._config_signature(config)
@@ -366,21 +501,23 @@ class LiveSessionManager:
                 await self._async_close(conversation_id, connection)
                 connection = None
             if connection is None:
-                context_manager = client.connect(config)
-                session = await context_manager.__aenter__()
-                connection = _LiveConnection(
-                    context_manager=context_manager,
-                    session=session,
-                    config_signature=signature,
-                )
+                if device_id is not None:
+                    connection = await self._async_take_prewarm(device_id, signature)
+                if connection is None:
+                    if callable(client):
+                        client = await client()
+                    connection = await self._async_connect(
+                        client, config, signature, device_id
+                    )
                 self._connections[conversation_id] = connection
-                if self.meter and not self.meter.duration_billed:
-                    self.meter.add(connections=1)
                 _LOGGER.info(
                     "Opened live-model session for conversation %s with config %s",
                     conversation_id,
                     signature[:12],
                 )
+            elif device_id is not None:
+                connection.device_id = device_id
+                self._discard_prewarm_in_background(device_id)
 
             current_task = asyncio.current_task()
             connection.turn_complete = False
@@ -427,11 +564,18 @@ class LiveSessionManager:
                 self._async_cancel_active_turn(conversation_id)
                 for conversation_id in tuple(self._active_turn_tasks)
             ))
+        await self.async_close_prewarms()
         for conversation_id, connection in list(self._connections.items()):
             await self._async_close(conversation_id, connection)
         self._completed_conversations.clear()
         self._sessions_to_retire.clear()
         self._closed_turn_profiles.clear()
+
+    async def async_close_prewarms(self) -> None:
+        """Cancel and close all unclaimed preconnects."""
+        for device_id in list(self._prewarm_tasks):
+            self._discard_prewarm_in_background(device_id)
+        await asyncio.gather(*self._prewarm_cleanup)
 
     def complete_conversation(self, conversation_id: str) -> None:
         """Mark a conversation complete and retire its session after the turn."""
@@ -618,6 +762,11 @@ class LiveSessionManager:
         if self._connections.get(conversation_id) is not connection:
             return
         self._connections.pop(conversation_id, None)
+        await self._async_exit(connection, conversation_id)
+
+    @staticmethod
+    async def _async_exit(connection: _LiveConnection, session_id: str) -> None:
+        """Bound the provider's WebSocket close handshake."""
         try:
             async with asyncio.timeout(SESSION_CLOSE_TIMEOUT):
                 await connection.context_manager.__aexit__(None, None, None)
@@ -625,12 +774,12 @@ class LiveSessionManager:
             _LOGGER.warning(
                 "Closing live-model session for conversation %s timed out; "
                 "abandoning it so the next turn can start",
-                conversation_id,
+                session_id,
             )
         except Exception:  # noqa: BLE001
             _LOGGER.debug(
                 "Error closing live-model session for conversation %s",
-                conversation_id,
+                session_id,
                 exc_info=True,
             )
 

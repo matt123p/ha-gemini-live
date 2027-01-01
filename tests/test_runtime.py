@@ -65,6 +65,118 @@ def _make_config(**overrides) -> LiveConfig:
     return LiveConfig(**defaults)
 
 
+async def test_acquire_adopts_inflight_prewarm_and_keeps_conversation():
+    manager = LiveSessionManager()
+    connecting = asyncio.Event()
+    finish_connect = asyncio.Event()
+    closed = asyncio.Event()
+    session = SimpleNamespace(is_open=True)
+    configs = []
+    wake_config = _make_config()
+
+    @contextlib.asynccontextmanager
+    async def connect(config):
+        configs.append(config)
+        connecting.set()
+        await finish_connect.wait()
+        try:
+            yield session
+        finally:
+            closed.set()
+
+    client = SimpleNamespace(connect=connect)
+
+    async def setup():
+        return client, wake_config
+
+    async def turn():
+        async with manager.acquire(
+            "conversation", client, wake_config, device_id="kitchen"
+        ) as acquired:
+            assert acquired is session
+
+    manager.async_prewarm_device("kitchen", setup)
+    await connecting.wait()
+    turn_task = asyncio.create_task(turn())
+    await asyncio.sleep(0)
+    assert not turn_task.done()
+    finish_connect.set()
+    await turn_task
+    assert manager.has_device_session("kitchen")
+    assert not manager.has_device_session("living-room")
+    await manager.async_discard_prewarm("kitchen")
+    assert not closed.is_set()
+    assert configs == [wake_config]
+    await manager.async_close_all()
+    assert closed.is_set()
+
+
+@pytest.mark.parametrize("reason", ["arbitration", "expiry", "signature"])
+async def test_unused_prewarm_closes(reason):
+    manager = LiveSessionManager()
+    connected = asyncio.Event()
+    closed = asyncio.Event()
+    prewarmed = object()
+    actual = object()
+    wake_config = _make_config()
+    turn_config = _make_config(model="different")
+
+    @contextlib.asynccontextmanager
+    async def connect(config):
+        if config is not wake_config:
+            yield actual
+            return
+        connected.set()
+        try:
+            yield prewarmed
+        finally:
+            closed.set()
+
+    client = SimpleNamespace(connect=connect)
+
+    async def setup():
+        return client, wake_config
+
+    manager.async_prewarm_device("kitchen", setup, ttl=0.05 if reason == "expiry" else 8)
+    await connected.wait()
+    if reason == "arbitration":
+        await manager.async_discard_prewarm("kitchen")
+    elif reason == "signature":
+        async with manager.acquire(
+            "conversation", client, turn_config, device_id="kitchen"
+        ) as session:
+            assert session is actual
+    await asyncio.wait_for(closed.wait(), 1)
+    await manager.async_close_all()
+
+
+async def test_stalled_preconnect_falls_back_to_regular_client():
+    manager = LiveSessionManager()
+    cancelled = asyncio.Event()
+    actual = object()
+
+    async def stalled():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    @contextlib.asynccontextmanager
+    async def connect(config):
+        yield actual
+
+    async def create_client():
+        return SimpleNamespace(connect=connect)
+
+    manager.async_prewarm_device("kitchen", stalled)
+    async with manager.acquire(
+        "conversation", create_client, _make_config(), device_id="kitchen"
+    ) as session:
+        assert session is actual
+    await manager.async_close_all()
+    assert cancelled.is_set()
+
+
 def _pipeline_run(
     run_id: str,
     *,
